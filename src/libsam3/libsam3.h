@@ -223,8 +223,9 @@ extern int sam3CreateSilentSession(Sam3Session *ses, const char *hostname,
  * returns <0 on error, 0 on ok
  * 'ses' must be properly initialized
  * each socket is closed with sam3tcpDisconnect(): the call can last
- * SAM3_CLOSE_WAIT_MS (2000 ms) per socket still open, the session's and the
- * forward one, when the bridge does not close its side
+ * SAM3_CLOSE_WAIT_MS (2000 ms) per socket still open (the session's, the
+ * forward one, one per connection not closed yet) when the bridge does not
+ * close its side
  */
 extern int sam3CloseSession(Sam3Session *ses);
 
