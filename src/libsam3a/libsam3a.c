@@ -819,8 +819,16 @@ static void sesDisconnect(Sam3ASession *ses) {
   if (!ses->cancelled && ses->fd >= 0) {
     ses->cancelled = 1;
     shutdown(ses->fd, SHUT_RDWR);
-    for (Sam3AConnection *c = ses->connlist; c != NULL; c = c->next)
+    for (Sam3AConnection *c = ses->connlist; c != NULL; c = c->next) {
+      // a connection that is not established yet gets no cbDisconnected:
+      // tell it through cbError, or its owner waits for ever
+      if (!c->cancelled && c->fd >= 0 && !c->callDisconnectCB) {
+        strcpyerrc(c, "SESSION_CLOSED");
+        if (c->cb.cbError != NULL)
+          c->cb.cbError(c);
+      }
       connDisconnect(c);
+    }
     if (ses->callDisconnectCB && ses->cb.cbDisconnected != NULL)
       ses->cb.cbDisconnected(ses);
   }
