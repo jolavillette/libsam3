@@ -192,30 +192,24 @@ static int sam3aBytesAvail(int fd) {
 // IPv4 address (network byte order) of a host name or of a dotted address
 // can be called by several threads
 // 0: error
-static uint32_t sam3aResolveHost(const char *hostname) {
+static uint32_t sam3aLookupHost(const char *hostname) {
   struct hostent *host = NULL;
   char *addr = NULL, *buf = NULL;
   uint32_t ip = 0;
   //
-  if (hostname == NULL || !hostname[0])
-    return 0;
 #if defined(_WIN32) || defined(__APPLE__) || defined(__FreeBSD__) ||            \
-    defined(__ANDROID__) || (!defined(__linux__) && !defined(AI_PASSIVE))
-  // the result of gethostbyname() belongs to the calling thread (last case:
-  // the headers, in strict C mode, declare nothing else)
+    defined(__ANDROID__) || (!defined(__linux__) && !defined(AI_PASSIVE)) ||    \
+    (defined(__linux__) && !defined(__USE_MISC) && !defined(_GNU_SOURCE) &&     \
+     !defined(_BSD_SOURCE))
+  // the result of gethostbyname() belongs to the calling thread. last two
+  // cases: in strict C or POSIX mode the headers may declare nothing else, it
+  // is then for one thread at a time
   host = gethostbyname(hostname);
 #elif defined(__linux__)
   // gethostbyname() has one result for the whole process
-  // the headers do not declare these two in strict C or POSIX mode
-  extern int gethostbyname_r(const char *, struct hostent *, char *, size_t,
-                             struct hostent **, int *);
-  int err = 0, *errp = &err;
   struct hostent data;
   size_t size = 1024;
   //
-#ifdef h_errno
-  errp = &h_errno;
-#endif
   do {
     char *n = realloc(buf, size *= 2);
     //
@@ -224,7 +218,8 @@ static uint32_t sam3aResolveHost(const char *hostname) {
       return 0;
     }
     buf = n;
-  } while (gethostbyname_r(hostname, &data, buf, size, &host, errp) == ERANGE);
+  } while (gethostbyname_r(hostname, &data, buf, size, &host, &h_errno) ==
+           ERANGE);
 #else
   // gethostbyname() may have one result for the whole process
   struct addrinfo hints, *list = NULL;
@@ -253,6 +248,10 @@ static uint32_t sam3aResolveHost(const char *hostname) {
   if (ip == 0 && libsam3a_debug)
     fprintf(stderr, "ERROR: can't resolve '%s'\n", hostname);
   return ip;
+}
+
+static uint32_t sam3aResolveHost(const char *hostname) {
+  return (hostname != NULL && hostname[0] ? sam3aLookupHost(hostname) : 0);
 }
 
 static int sam3aConnect(uint32_t ip, int port, int *complete) {
