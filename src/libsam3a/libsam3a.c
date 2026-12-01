@@ -860,41 +860,47 @@ static int aioSender(int fd, Sam3AIO *aio) {
 static int aioLineReader(int fd, Sam3AIO *aio) {
   //
   for (;;) {
-    int av = sam3aBytesAvail(fd), rd;
+    int av = sam3aBytesAvail(fd), rd, len, eol = 0;
     //
-    if (av < 0)
-      return -1;
     if (av == 0)
       return 0; // do nothing
     if (aio->dataPos >= aio->dataUsed - 1)
       return -1; // line too long
-    if ((rd = (aio->dataUsed - 1) - aio->dataPos) > av)
+    // av < 0: not known, recv() will tell
+    if ((rd = (aio->dataUsed - 1) - aio->dataPos) > av && av > 0)
       rd = av;
     if ((rd = recv(fd, aio->data + aio->dataPos, rd, MSG_PEEK)) < 0) {
       if (errno == EINTR)
         continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK)
+        return 0; // do nothing
       return -1;
     }
     if (rd == 0)
-      return 0; // do nothing
+      return (av < 0 ? -1 : 0); // connection closed; else do nothing
     // now look for '\n'
-    for (int f = aio->dataPos; f < aio->dataPos + rd; ++f) {
-      if (aio->data[f] == '\n') {
-        // got it!
-        if (recv(fd, aio->data + aio->dataPos, f - aio->dataPos + 1, 0) !=
-            f + 1)
-          return -1;                      // the thing that should not be
-        aio->data[f] = 0;                 // convert to asciiz
-        aio->dataUsed = aio->dataPos = f; // length
-        return 1;                         // '\n' found!
-      }
-      if (!aio->data[f])
+    for (len = 0; len < rd && !eol; ++len) {
+      if (!aio->data[aio->dataPos + len])
         return -1; // there should not be zero bytes
+      eol = (aio->data[aio->dataPos + len] == '\n');
     }
-    // no '\n' found
-    if (recv(fd, aio->data + aio->dataPos, rd, 0) != rd)
+    // read these bytes, the next turn looks again at those that are not read
+    if ((rd = recv(fd, aio->data + aio->dataPos, len, 0)) < 0) {
+      if (errno == EINTR)
+        continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK)
+        return 0; // do nothing
+      return -1;
+    }
+    if (rd == 0)
       return -1; // the thing that should not be
     aio->dataPos += rd;
+    if (eol && rd == len) {
+      // got it!
+      aio->data[--aio->dataPos] = 0; // convert to asciiz
+      aio->dataUsed = aio->dataPos;  // length
+      return 1;                      // '\n' found!
+    }
   }
 }
 
@@ -1407,12 +1413,8 @@ static void aioConnDataReader(Sam3AConnection *conn) {
   while (sam3aIsActiveConnection(conn)) {
     int av = sam3aBytesAvail(conn->fd), rd;
     //
-    if (av < 0) {
-      if (buf != NULL)
-        free(buf);
-      connError(conn, "IO_ERROR");
-      return;
-    }
+    if (av < 0)
+      av = 4096; // not known, recv() will tell
     if (av == 0)
       av = 1;
     if (bufsz < av) {
