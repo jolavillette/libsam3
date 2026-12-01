@@ -162,6 +162,11 @@ int sam3tcpConnectIP(uint32_t ip, int port) {
   }
   //
   setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (const char*)&val, sizeof(val));
+#ifdef SO_NOSIGPIPE
+  // no MSG_NOSIGNAL here (macOS, BSD): without this a send() to a closed
+  // connection kills the process with SIGPIPE
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, (const char*)&val, sizeof(val));
+#endif
   //
   if (connect(fd, (struct sockaddr *)&addr, sizeof(struct sockaddr_in)) < 0) {
     if (libsam3_debug)
