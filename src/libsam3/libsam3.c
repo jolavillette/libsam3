@@ -1258,7 +1258,9 @@ ssize_t sam3DatagramReceive(Sam3Session *ses, void *buf, size_t bufsize) {
       strcpyerr(ses, "IO_ERROR");
       return -1;
     }
-    if (!sam3IsGoodReply(rep, "DATAGRAM", "RECEIVED", "SIZE", NULL)) {
+    // a RAW session gets "RAW RECEIVED", a DATAGRAM one "DATAGRAM RECEIVED"
+    if (!sam3IsGoodReply(rep, "DATAGRAM", "RECEIVED", "SIZE", NULL) &&
+        !sam3IsGoodReply(rep, "RAW", "RECEIVED", "SIZE", NULL)) {
       strcpyerr(ses, "I2P_ERROR");
       sam3FreeFieldList(rep);
       return -1;
@@ -1276,9 +1278,10 @@ ssize_t sam3DatagramReceive(Sam3Session *ses, void *buf, size_t bufsize) {
       return -1;
     }
     //
+    // more than any datagram can hold: not a size
     while (*v && isdigit(*v)) {
-      if ((size = size * 10 + v[0] - '0') > bufsize) {
-        strcpyerr(ses, "I2P_ERROR_BUFFER_TOO_SMALL");
+      if ((size = size * 10 + v[0] - '0') > 65536) {
+        strcpyerr(ses, "I2P_ERROR_SIZE");
         sam3FreeFieldList(rep);
         return -1;
       }
@@ -1291,6 +1294,24 @@ ssize_t sam3DatagramReceive(Sam3Session *ses, void *buf, size_t bufsize) {
       return -1;
     }
     sam3FreeFieldList(rep);
+    //
+    if ((size_t)size > bufsize) {
+      // the datagram is lost, but it must leave the stream: the next
+      // message starts after it
+      char drop[1024];
+      //
+      while (size > 0) {
+        ssize_t part = (size > (ssize_t)sizeof(drop) ? (ssize_t)sizeof(drop) : size);
+        //
+        if (sam3tcpReceive(ses->fd, drop, part) != part) {
+          strcpyerr(ses, "IO_ERROR");
+          return -1;
+        }
+        size -= part;
+      }
+      strcpyerr(ses, "I2P_ERROR_BUFFER_TOO_SMALL");
+      return -1;
+    }
     //
     if (sam3tcpReceive(ses->fd, buf, size) != size) {
       strcpyerr(ses, "IO_ERROR");

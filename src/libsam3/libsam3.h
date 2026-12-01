@@ -301,7 +301,8 @@ extern int sam3DatagramSend(Sam3Session *ses, const char *destkey,
 
 /*
  * receives datagram and sets 'destkey' to source pubkey (if not RAW)
- * returns <0 on error (buffer too small is error too) or number of bytes
+ * returns <0 on error (buffer too small is error too: that datagram is
+ * dropped, the next call reads the next one) or number of bytes
  * written to 'buf' you still have to call sam3CloseSession() on failure sets
  * ses->error on error will necer receive datagrams bigger than 31KB (32KB for
  * RAW)
