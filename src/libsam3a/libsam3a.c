@@ -27,6 +27,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -269,11 +270,7 @@ static int sam3aSendBytes(int fd, const void *buf, int bufSize) {
         continue; // interrupted by signal
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
         // bufSize is too big
-        if (bufSize == 1)
-          break; // can't send anything
-        // try to send a half of a buffer
-        if ((wr = sam3aSendBytes(fd, c, bufSize / 2)) < 0)
-          return wr; // error
+        break; // can't send more now
       } else {
         return -1; // alas
       }
@@ -1476,13 +1473,7 @@ static void aioConnDataWriter(Sam3AConnection *conn) {
     }
     if (wr == 0)
       break; // can't write more bytes
-    conn->aio.dataPos += wr;
-    if (conn->aio.dataPos < conn->aio.dataUsed) {
-      memmove(conn->aio.data, conn->aio.data + conn->aio.dataPos,
-              conn->aio.dataUsed - conn->aio.dataPos);
-      conn->aio.dataUsed -= conn->aio.dataPos;
-      conn->aio.dataPos = 0;
-    }
+    conn->aio.dataPos += wr; // sam3aSend() drops these bytes
   }
   //
   if (conn->aio.dataPos >= conn->aio.dataUsed) {
@@ -1713,6 +1704,33 @@ Sam3AConnection *sam3aStreamAcceptEx(Sam3ASession *ses,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// make room for 'size' more bytes in the send buffer
+// the bytes before dataPos are already sent: they are dropped when they are
+// more than a quarter of those that wait, or when the buffer can't grow
+// <0: error, nothing is lost; 0: ok
+static int aioReserve(Sam3AIO *aio, int size) {
+  while (size > aio->dataSize - aio->dataUsed) {
+    int waiting = aio->dataUsed - aio->dataPos;
+    //
+    if (aio->dataPos <= waiting / 4 && size <= INT_MAX - aio->dataUsed) {
+      // we need more pepper!
+      char *nb = realloc(aio->data, aio->dataUsed + size);
+      //
+      if (nb != NULL) {
+        aio->data = nb;
+        aio->dataSize = aio->dataUsed + size;
+        break;
+      }
+    }
+    if (aio->dataPos == 0)
+      return -1; // alas
+    memmove(aio->data, aio->data + aio->dataPos, waiting);
+    aio->dataUsed = waiting;
+    aio->dataPos = 0;
+  }
+  return 0;
+}
+
 int sam3aSend(Sam3AConnection *conn, const void *data, int datasize) {
   if (datasize == -1)
     datasize = (data != NULL ? strlen((const char *)data) : 0);
@@ -1722,16 +1740,8 @@ int sam3aSend(Sam3AConnection *conn, const void *data, int datasize) {
       ((datasize > 0 && data != NULL) || datasize == 0)) {
     // try to add data to send buffer
     if (datasize > 0) {
-      if (conn->aio.dataUsed + datasize > conn->aio.dataSize) {
-        // we need more pepper!
-        int newsz = conn->aio.dataUsed + datasize;
-        char *nb = realloc(conn->aio.data, newsz);
-        //
-        if (nb == NULL)
-          return -1; // alas
-        conn->aio.data = nb;
-        conn->aio.dataSize = newsz;
-      }
+      if (aioReserve(&conn->aio, datasize) < 0)
+        return -1; // alas
       //
       memcpy(conn->aio.data + conn->aio.dataUsed, data, datasize);
       conn->aio.dataUsed += datasize;
