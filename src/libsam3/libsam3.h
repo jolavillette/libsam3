@@ -70,7 +70,9 @@ extern int sam3tcpConnectIP(uint32_t ip, int port);
  * and the socket is closed. the call therefore lasts until the peer closes:
  * at once with a bridge that closes when we do, and SAM3_CLOSE_WAIT_MS at
  * most (2000 ms unless the library is built with another value) when the
- * peer never closes its side or never stops writing
+ * peer never closes its side or never stops writing.
+ * another thread blocked in a read on this socket is woken at the end of
+ * that wait only, and does not get the bytes dropped meanwhile
  */
 extern int sam3tcpDisconnect(int fd);
 

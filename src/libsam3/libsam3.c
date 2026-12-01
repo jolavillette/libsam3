@@ -236,7 +236,9 @@ static int sam3GracefulClose(int fd) {
   char buf[4096];
   long start = sam3GracefulClose_Ms(), left;
   //
-  shutdown(fd, 1); // SHUT_WR, SD_SEND
+  // not a connected socket (a descriptor given by mistake): nothing to wait
+  if (shutdown(fd, 1) != 0) // SHUT_WR, SD_SEND
+    return close(fd);
   while ((left = SAM3_CLOSE_WAIT_MS - (sam3GracefulClose_Ms() - start)) > 0 &&
          left <= SAM3_CLOSE_WAIT_MS) {
     int rd;
@@ -276,6 +278,9 @@ static int sam3GracefulClose(int fd) {
 #endif
     }
   }
+  // wake a thread that is blocked in a read on this socket, as closing
+  // always did; only now, when nothing is left unread
+  shutdown(fd, 2); // SHUT_RDWR, SD_BOTH
   return close(fd);
 }
 
