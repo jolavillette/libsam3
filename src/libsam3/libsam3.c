@@ -221,11 +221,12 @@ int sam3tcpDisconnect(int fd) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// was the last socket call interrupted by a signal?
-// Winsock does not set errno
+// was the last socket call interrupted by a signal, so that it must be
+// tried again? never on Windows: Winsock does not set errno, and its
+// WSAEINTR means that the call was cancelled
 static int sam3tcpIsInterrupted(void) {
 #ifdef __MINGW32__
-  return (WSAGetLastError() == WSAEINTR);
+  return 0;
 #else
   return (errno == EINTR);
 #endif
