@@ -1183,10 +1183,10 @@ int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
     while (hostlen > 0 && isspace((unsigned char)hostname[hostlen - 1]))
       --hostlen;
     // a space, a control character or a quote would end the HOST token and
-    // add others to the command
+    // add others to the command; a backslash would make it take the next ones
     for (int f = 0; f < hostlen; ++f) {
       if ((unsigned char)hostname[f] <= 32 || hostname[f] == 127 ||
-          hostname[f] == '"') {
+          hostname[f] == '"' || hostname[f] == '\\') {
         strcpyerr(ses, "INVALID_HOSTNAME");
         return -1;
       }
