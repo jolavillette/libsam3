@@ -257,8 +257,16 @@ ssize_t sam3tcpReceiveEx(int fd, void *buf, size_t bufSize, int allowPartial) {
     //
     if (rd < 0 && errno == EINTR)
       continue; // interrupted by signal
-    if (rd == 0)
+    if (rd == 0) {
+      // closed by the peer. a read error with nothing received returns 0
+      // too (-0): clear the error value, so that the caller can tell them
+#ifdef _WIN32
+      WSASetLastError(0);
+#else
+      errno = 0;
+#endif
       return total;
+    }
     if (rd < 0)
       return -total;
     c += rd;
