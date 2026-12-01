@@ -1354,9 +1354,12 @@ int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
       strcpyerr(ses, "INVALID_HOSTNAME");
       return -1;
     }
-    // blanks at the end (a line feed left by fgets()) are not sent
+    // blanks at the end (a line feed left by fgets()) are not sent: those of
+    // ASCII, isspace() follows the locale and would cut UTF-8
     hostlen = (int)strlen(hostname);
-    while (hostlen > 0 && isspace((unsigned char)hostname[hostlen - 1]))
+    while (hostlen > 0 && (hostname[hostlen - 1] == ' ' ||
+                           (hostname[hostlen - 1] >= '\t' &&
+                            hostname[hostlen - 1] <= '\r')))
       --hostlen;
     // a space, a control character or a quote would end the HOST token and
     // add others to the command; a backslash would make it take the next ones
