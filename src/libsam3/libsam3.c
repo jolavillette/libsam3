@@ -876,38 +876,48 @@ static inline void strcpyerr(Sam3Session *ses, const char *errstr) {
     strncpy(ses->error, errstr, sizeof(ses->error) - 1);
 }
 
-// strings of the caller go into SAM command lines. the blanks at the end of one
-// (a line feed left by fgets()) are not sent. one that is the value of a
-// parameter (a name, a key) must not hold another blank, a control character
-// or a double quote: it would end the value, add parameters, or with a line
-// feed start another command. these functions return the length to send, or -1
-// (the blanks of ASCII: isspace() follows the locale and would cut UTF-8)
-static int sam3IsBlank(char c) { return (c == ' ' || (c >= '\t' && c <= '\r')); }
+// strings of the caller go into SAM command lines. these two functions return
+// the length to send, -1 when the string must not be sent
+#define SAM3_ARGUMENT_MAX (1024 * 1024)
 
+// a name or a key is one word, the whole of it between double quotes or not:
+// what ends a word for one bridge or another (or another quote) would add
+// parameters, a line feed would start a command. the blanks at the end (a line feed left by fgets()) are not sent; those of
+// ASCII: isspace() follows the locale and would cut UTF-8
 static int sam3TokenLength(const char *s) {
-  int len = (int)strlen(s);
+  size_t len = strlen(s), slashes = 0;
+  int quoted;
   //
-  while (len > 0 && sam3IsBlank(s[len - 1]))
+  while (len > 0 &&
+         (s[len - 1] == ' ' || (s[len - 1] >= '\t' && s[len - 1] <= '\r')))
     --len;
-  for (int f = 0; f < len; ++f) {
-    if ((unsigned char)s[f] <= 32 || s[f] == 127 || s[f] == '"')
+  if (len > SAM3_ARGUMENT_MAX)
+    return -1;
+  quoted = (len > 2 && s[0] == '"' && s[len - 1] == '"');
+  for (size_t f = quoted; f < len - quoted; ++f) {
+    if (strchr(" \t\n\b\f\"", s[f]) != NULL ||
+        (quoted && ((unsigned char)s[f] < 32 || s[f] == 127)))
       return -1;
   }
-  return len;
+  // a backslash at the end would take what follows it on the line
+  for (size_t f = len - quoted; f > 0 && s[f - 1] == '\\'; --f)
+    ++slashes;
+  return (slashes % 2 ? -1 : (int)len);
 }
 
-// the same for a list of options ("key=value key=value"): spaces and quotes
-// belong there, a line feed or another control character does not
+// a list of options ("key=value key=value") only has to stay on its line; the
+// end of line that it ends with (a line read from a file) is not sent
 static int sam3OptionsLength(const char *s) {
-  int len = (int)strlen(s);
+  size_t len = strlen(s);
   //
-  while (len > 0 && sam3IsBlank(s[len - 1]))
+  while (len > 0 && s[len - 1] == '\n') {
     --len;
-  for (int f = 0; f < len; ++f) {
-    if (((unsigned char)s[f] < 32 && s[f] != '\t') || s[f] == 127)
-      return -1;
+    if (len > 0 && s[len - 1] == '\r')
+      --len;
   }
-  return len;
+  if (len > SAM3_ARGUMENT_MAX || memchr(s, '\n', len) != NULL)
+    return -1;
+  return (int)len;
 }
 
 int sam3GenerateKeys(Sam3Session *ses, const char *hostname, int port,
@@ -1409,8 +1419,8 @@ int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
 int sam3DatagramSend(Sam3Session *ses, const char *destkey, const void *buf,
                      size_t bufsize) {
   if (ses != NULL) {
-    char *dbuf;
-    int res, dbufsz, keylen;
+    char *dbuf, *p;
+    int res, dbufsz, keylen, chanlen;
     //
     if (ses->type == SAM3_SESSION_STREAM) {
       strcpyerr(ses, "INVALID_SESSION_TYPE");
@@ -1429,14 +1439,23 @@ int sam3DatagramSend(Sam3Session *ses, const char *destkey, const void *buf,
       strcpyerr(ses, "INVALID_DATA");
       return -1;
     }
-    dbufsz = bufsize + 4 + keylen + 1 + strlen(ses->channel) + 1;
+    chanlen = strlen(ses->channel);
+    dbufsz = bufsize + 4 + keylen + 1 + chanlen + 1;
     if ((dbuf = malloc(dbufsz)) == NULL) {
       strcpyerr(ses, "OUT_OF_MEMORY");
       return -1;
     }
-    memset(dbuf, 0, dbufsz);
-    sprintf(dbuf, "3.0 %s %.*s\n", ses->channel, keylen, destkey);
-    memcpy(dbuf + strlen(dbuf), buf, bufsize);
+    // "3.0 <channel> <key>\n", then the data
+    p = dbuf;
+    memcpy(p, "3.0 ", 4);
+    p += 4;
+    memcpy(p, ses->channel, chanlen);
+    p += chanlen;
+    *p++ = ' ';
+    memcpy(p, destkey, keylen);
+    p += keylen;
+    *p++ = '\n';
+    memcpy(p, buf, bufsize);
     res = sam3udpSendToIP(ses->ip, ses->port, dbuf, dbufsz);
     free(dbuf);
     strcpyerr(ses, (res < 0 ? "IO_ERROR" : NULL));
