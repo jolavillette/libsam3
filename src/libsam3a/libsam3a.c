@@ -200,14 +200,22 @@ static uint32_t sam3aResolveHost(const char *hostname) {
   if (hostname == NULL || !hostname[0])
     return 0;
 #if defined(_WIN32) || defined(__APPLE__) || defined(__FreeBSD__) ||            \
-    defined(__ANDROID__)
-  // the result of gethostbyname() belongs to the calling thread
+    defined(__ANDROID__) || (!defined(__linux__) && !defined(AI_PASSIVE))
+  // the result of gethostbyname() belongs to the calling thread (last case:
+  // the headers, in strict C mode, declare nothing else)
   host = gethostbyname(hostname);
 #elif defined(__linux__)
   // gethostbyname() has one result for the whole process
+  // the headers do not declare these two in strict C or POSIX mode
+  extern int gethostbyname_r(const char *, struct hostent *, char *, size_t,
+                             struct hostent **, int *);
+  int err = 0, *errp = &err;
   struct hostent data;
   size_t size = 1024;
   //
+#ifdef h_errno
+  errp = &h_errno;
+#endif
   do {
     char *n = realloc(buf, size *= 2);
     //
@@ -216,8 +224,7 @@ static uint32_t sam3aResolveHost(const char *hostname) {
       return 0;
     }
     buf = n;
-  } while (gethostbyname_r(hostname, &data, buf, size, &host, &h_errno) ==
-           ERANGE);
+  } while (gethostbyname_r(hostname, &data, buf, size, &host, errp) == ERANGE);
 #else
   // gethostbyname() may have one result for the whole process
   struct addrinfo hints, *list = NULL;
