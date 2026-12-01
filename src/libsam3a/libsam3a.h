@@ -99,7 +99,11 @@ typedef struct {
                                                 only after cbCreated() */
   void (*cbDatagramRead)(Sam3ASession *ses, const void *buf,
                          int bufsize); /* called when we got a datagram; bufsize
-                                          >= 0; destkey set */
+                                          >= 0; destkey set (empty for a RAW
+                                          one). as long as it is given, the
+                                          library reads the socket of RAW and
+                                          DATAGRAM sessions; without it, it
+                                          leaves the socket alone */
   void (*cbDestroy)(Sam3ASession *ses); /* called when fd is already closed, but
                                            keys is not cleared */
 } Sam3ASessionCallbacks;

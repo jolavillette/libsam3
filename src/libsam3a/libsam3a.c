@@ -2061,6 +2061,69 @@ int sam3aSend(Sam3AConnection *conn, const void *data, int datasize) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// one UDP packet to the datagram port of the bridge
+static int sam3aSendPacket(uint32_t ip, int port, const void *buf,
+                           int bufSize) {
+  struct sockaddr_in addr;
+  int fd, res;
+  //
+  if (port < 1 || port > 65535)
+    port = DEFAULT_UDP_PORT;
+  if ((fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)) < 0)
+    return -1;
+#ifdef __APPLE__
+  // by default a packet of more than 9216 bytes is refused
+  res = 65536;
+  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &res, sizeof(res));
+#endif
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = ip;
+  res = sendto(fd, buf, bufSize, 0, (struct sockaddr *)&addr, sizeof(addr));
+  close(fd);
+  return (res == bufSize ? 0 : -1);
+}
+
+int sam3aDatagramSend(Sam3ASession *ses, const char *destkey, const void *buf,
+                      int bufsize) {
+  char *dbuf;
+  int res, hlen;
+  //
+  if (ses == NULL)
+    return -1;
+  if (!sam3aIsActiveSession(ses) || !ses->callDisconnectCB) {
+    // not created yet, or not any more
+    strcpyerrs(ses, "INVALID_SESSION");
+    return -1;
+  }
+  if (ses->type == SAM3A_SESSION_STREAM) {
+    strcpyerrs(ses, "INVALID_SESSION_TYPE");
+    return -1;
+  }
+  if (!sam3aIsValidPubKey(destkey)) {
+    strcpyerrs(ses, "INVALID_KEY");
+    return -1;
+  }
+  if (buf == NULL || bufsize < 1 || bufsize > 31744) {
+    strcpyerrs(ses, "INVALID_DATA");
+    return -1;
+  }
+  hlen = (int)(4 + strlen(ses->channel) + 1 + strlen(destkey) + 1);
+  if ((dbuf = malloc(hlen + 1 + bufsize)) == NULL) {
+    strcpyerrs(ses, "OUT_OF_MEMORY");
+    return -1;
+  }
+  snprintf(dbuf, hlen + 1, "3.0 %s %s\n", ses->channel, destkey);
+  memcpy(dbuf + hlen, buf, bufsize);
+  res = sam3aSendPacket(ses->ip, ses->port, dbuf, hlen + bufsize);
+  free(dbuf);
+  if (res < 0)
+    strcpyerrs(ses, "IO_ERROR");
+  return res;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 int sam3aIsHaveActiveConnections(const Sam3ASession *ses) {
   if (sam3aIsActiveSession(ses)) {
     for (const Sam3AConnection *c = ses->connlist; c != NULL; c = c->next) {
@@ -2118,6 +2181,219 @@ static int sesBridgeGone(const Sam3ASession *ses) {
 #endif
 }
 
+// datagrams of the RAW and DATAGRAM sessions, for an application that gave a
+// cbDatagramRead callback; without one the socket is left to the application.
+// nothing is read beyond the datagram at hand.
+// ses->aio holds the header line then the payload. dataPos: bytes received;
+// dataUsed: 0 as long as the header line is not complete, then the size of
+// the whole, header line included (its '\n' is replaced by a zero byte)
+#define SAM3A_DGRAM_HEADER_MAX (8192)
+#define SAM3A_DGRAM_MAX (65536)
+
+// next blank separated part of a header line; NULL: no more.
+// works in place: a datagram must not be taken for a line when memory is short
+static const char *dgramToken(const char **line, int *len) {
+  const char *p = *line, *e;
+  //
+  while (*p && isspace((unsigned char)*p))
+    ++p;
+  if ((e = xstrtokend(p)) == NULL)
+    return NULL;
+  *line = e;
+  *len = (int)(e - p);
+  return p;
+}
+
+static int dgramTokenIs(const char *tk, int len, const char *str) {
+  return (tk != NULL && len == (int)strlen(str) && memcmp(tk, str, len) == 0);
+}
+
+// value of a field; NULL: no such field
+static const char *dgramField(const char *line, const char *name, int *len) {
+  const char *tk;
+  int nlen = (int)strlen(name);
+  //
+  while ((tk = dgramToken(&line, len)) != NULL) {
+    if (*len > nlen && tk[nlen] == '=' && memcmp(tk, name, nlen) == 0) {
+      *len -= nlen + 1;
+      return tk + nlen + 1;
+    }
+  }
+  return NULL;
+}
+
+// bytes of payload that follow this header line, -1: the line is not the
+// header of a datagram, -2: error (text in 'err', which has room for a line)
+static int dgramHeader(const char *line, char *err) {
+  const char *rest = line, *w0, *w1, *v;
+  int l0 = 0, l1 = 0, len, size = 0;
+  //
+  w0 = dgramToken(&rest, &l0);
+  w1 = (w0 != NULL ? dgramToken(&rest, &l1) : NULL);
+  if (dgramTokenIs(w0, l0, "SESSION") && dgramTokenIs(w1, l1, "STATUS")) {
+    // the bridge tells that the session has ended
+    if ((v = dgramField(rest, "RESULT", &len)) != NULL &&
+        !dgramTokenIs(v, len, "OK")) {
+      memcpy(err, v, len);
+      err[len] = 0;
+      return -2;
+    }
+    return -1;
+  }
+  if ((!dgramTokenIs(w0, l0, "DATAGRAM") && !dgramTokenIs(w0, l0, "RAW")) ||
+      !dgramTokenIs(w1, l1, "RECEIVED"))
+    return -1;
+  strcpy(err, "I2P_ERROR_SIZE");
+  if ((v = dgramField(rest, "SIZE", &len)) == NULL || len < 1)
+    return -2;
+  for (; len > 0; --len, ++v) {
+    if (*v < '0' || *v > '9' ||
+        (size = size * 10 + (*v - '0')) > SAM3A_DGRAM_MAX)
+      return -2;
+  }
+  return size;
+}
+
+// what recv() returned when it returned no byte
+static void dgramNothingRead(Sam3ASession *ses, int rd) {
+  if (rd == 0) {
+    // closed by the bridge
+    sesDisconnect(ses);
+    return;
+  }
+#ifdef _WIN32
+  if (WSAGetLastError() == WSAEWOULDBLOCK)
+    return;
+#else
+  if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+    return;
+#endif
+  sesError(ses, "IO_ERROR");
+}
+
+static void dgramDeliver(Sam3ASession *ses) {
+  int hlen = (int)strlen(ses->aio.data) + 1, size = ses->aio.dataUsed - hlen;
+  int len;
+  const char *v;
+  char *copy;
+  //
+  if (ses->cb.cbDatagramRead == NULL) { // taken away since the header line
+    ses->aio.dataUsed = ses->aio.dataPos = 0;
+    return;
+  }
+  // a copy: the callback may end the session, or run the application's loop
+  if ((copy = malloc(size + 1)) == NULL) {
+    sesError(ses, "MEMORY_ERROR");
+    return;
+  }
+  memcpy(copy, ses->aio.data + hlen, size);
+  copy[size] = 0;
+  // no source in a RAW datagram
+  memset(ses->destkey, 0, sizeof(ses->destkey));
+  v = dgramField(ses->aio.data, "DESTINATION", &len);
+  if (v != NULL && len < (int)sizeof(ses->destkey)) {
+    memcpy(ses->destkey, v, len);
+    if (!sam3aIsValidPubKey(ses->destkey))
+      memset(ses->destkey, 0, sizeof(ses->destkey));
+  }
+  ses->aio.dataUsed = ses->aio.dataPos = 0;
+  ses->cb.cbDatagramRead(ses, copy, size);
+  free(copy);
+}
+
+// one datagram per call at most: select() tells when there is more
+static void aioSesDatagramReader(Sam3ASession *ses) {
+  Sam3AIO *aio = &ses->aio;
+  int rd;
+  //
+  for (int lines = 0; aio->dataUsed == 0; ++lines) {
+    char *eol, err[SAM3A_DGRAM_HEADER_MAX];
+    int len, size;
+    //
+    if (lines >= 1000)
+      return; // lines that are not datagrams: go on at the next call
+    if (aio->dataSize < SAM3A_DGRAM_HEADER_MAX) {
+      char *n = realloc(aio->data, SAM3A_DGRAM_HEADER_MAX);
+      //
+      if (n == NULL) {
+        sesError(ses, "MEMORY_ERROR");
+        return;
+      }
+      aio->data = n;
+      aio->dataSize = SAM3A_DGRAM_HEADER_MAX;
+    }
+    rd = recv(ses->fd, aio->data + aio->dataPos,
+              SAM3A_DGRAM_HEADER_MAX - aio->dataPos, MSG_PEEK);
+    if (rd > 0) {
+      // take the bytes up to the end of the line
+      eol = memchr(aio->data + aio->dataPos, '\n', rd);
+      len = (eol != NULL ? (int)(eol - aio->data) + 1 - aio->dataPos : rd);
+      rd = recv(ses->fd, aio->data + aio->dataPos, len, 0);
+    }
+    if (rd <= 0) {
+      dgramNothingRead(ses, rd);
+      return;
+    }
+    aio->dataPos += rd;
+    if (aio->data[aio->dataPos - 1] != '\n') {
+      if (aio->dataPos < SAM3A_DGRAM_HEADER_MAX)
+        continue; // the header line is not complete
+      sesError(ses, "I2P_ERROR");
+      return;
+    }
+    len = aio->dataPos; // of the line
+    aio->data[len - 1] = 0;
+    strcpy(err, "I2P_ERROR");
+    size = (strlen(aio->data) + 1 == (size_t)len ? dgramHeader(aio->data, err)
+                                                 : -2); // zero byte
+    if (size == -2) {
+      sesError(ses, err);
+      return;
+    }
+    if (size < 0) {
+      aio->dataPos = 0;
+      continue; // another line
+    }
+    if (aio->dataSize <= len + size) {
+      char *n = realloc(aio->data, len + size + 1);
+      //
+      if (n == NULL) {
+        sesError(ses, "MEMORY_ERROR");
+        return;
+      }
+      aio->data = n;
+      aio->dataSize = len + size + 1;
+    }
+    aio->dataUsed = len + size;
+  }
+  //
+  while (aio->dataPos < aio->dataUsed) {
+    rd = recv(ses->fd, aio->data + aio->dataPos, aio->dataUsed - aio->dataPos,
+              0);
+    if (rd <= 0) {
+      dgramNothingRead(ses, rd);
+      return;
+    }
+    aio->dataPos += rd;
+  }
+  dgramDeliver(ses);
+}
+
+// cbDatagramRead can be given or taken away at any time
+static void sesDatagramMode(Sam3ASession *ses) {
+  if (!sam3aIsActiveSession(ses) || ses->type == SAM3A_SESSION_STREAM ||
+      !ses->callDisconnectCB)
+    return;
+  if (ses->cb.cbDatagramRead != NULL) {
+    if (ses->cbAIOProcessorR == NULL) {
+      ses->aio.dataUsed = ses->aio.dataPos = 0;
+      ses->cbAIOProcessorR = aioSesDatagramReader;
+    }
+  } else if (ses->aio.dataUsed == 0 && ses->aio.dataPos == 0) {
+    ses->cbAIOProcessorR = NULL; // not in the middle of a datagram
+  }
+}
+
 int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
                          fd_set *wrs) {
   return sam3aAddSessionToFDSEx(ses, maxfd, rds, wrs, NULL);
@@ -2126,6 +2402,7 @@ int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
 int sam3aAddSessionToFDSEx(Sam3ASession *ses, int maxfd, fd_set *rds,
                            fd_set *wrs, fd_set *exs) {
   if (ses != NULL) {
+    sesDatagramMode(ses);
     if (sam3aIsActiveSession(ses)) {
       // a connect() in progress: Windows reports its failure in the
       // exception set only
@@ -2187,6 +2464,7 @@ void sam3aProcessSessionIOEx(Sam3ASession *ses, fd_set *rds, fd_set *wrs,
     Sam3AUseRef use;
     //
     useBegin(&use, ses);
+    sesDatagramMode(ses);
     if (ses->fd >= 0 && !ses->cancelled && ses->cbAIOProcessorR != NULL &&
         rds != NULL && FD_ISSET(ses->fd, rds))
       ses->cbAIOProcessorR(ses);
