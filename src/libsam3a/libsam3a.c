@@ -962,6 +962,226 @@ static void sam3aCloseSocket(int fd) {
   close(fd);
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// a callback may close the session or the connection the library is at work
+// on, or give the structure of the session a new session. what is at work is
+// noted here around the callbacks after which the library goes on, and the
+// functions that destroy an object or create a session mark it, so that the
+// library leaves it alone once the callback has returned.
+// the table is outside the structures (those of the sessions belong to the
+// application, which may copy, clear or free them) and has no pointer to the
+// stack that is followed (a callback may not return). a thread only touches
+// its own entries: a callback runs in the thread of the call. when there is no
+// free entry a thread gives its oldest one up: the object is then taken for
+// still there.
+#define SAM3A_USES (256)
+
+typedef struct Sam3AUseRef {
+  int idx; // <0: no entry
+} Sam3AUseRef;
+
+typedef struct {
+  const void *thread; // NULL: free entry; the only field that threads share
+  const Sam3AUseRef *owner;
+  unsigned seq;           // to find the oldest entry
+  const void *obj;        // session or connection
+  Sam3AConnection *next;  // connection out of its list: the following one
+  char gone;          // 1: destroyed, 2: the structure holds another session
+  char unlinked;      // connection out of its list, 'next' is set
+  char destroying;    // cbDestroy is running
+  char disconnecting; // session: cbDisconnected comes after the connections
+} Sam3AUse;
+
+static Sam3AUse sam3aUses[SAM3A_USES];
+static unsigned sam3aUseSeq = 0;
+
+// errno has another address in each thread: no thread library is needed
+static const void *useThread(void) { return (const void *)&errno; }
+
+// entry 'f' if it belongs to this thread
+static Sam3AUse *useMine(int f, const void *me) {
+  return (__atomic_load_n(&sam3aUses[f].thread, __ATOMIC_ACQUIRE) == me
+              ? &sam3aUses[f]
+              : NULL);
+}
+
+// NULL: no entry, or it was given up
+static Sam3AUse *useEntry(const Sam3AUseRef *ref) {
+  Sam3AUse *u = (ref->idx >= 0 ? useMine(ref->idx, useThread()) : NULL);
+  //
+  return (u != NULL && u->owner == ref ? u : NULL);
+}
+
+static void useBegin(Sam3AUseRef *ref, const void *obj) {
+  const void *me = useThread();
+  int first = (int)(((uintptr_t)me >> 4) % SAM3A_USES);
+  Sam3AUse *u = NULL;
+  //
+  ref->idx = -1;
+  for (int n = 0; n < SAM3A_USES && ref->idx < 0; ++n) {
+    int f = (first + n) % SAM3A_USES;
+    const void *nobody = NULL;
+    //
+    if (__atomic_load_n(&sam3aUses[f].thread, __ATOMIC_RELAXED) == NULL &&
+        __atomic_compare_exchange_n(&sam3aUses[f].thread, &nobody, me, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+      ref->idx = f;
+  }
+  for (int f = 0; f < SAM3A_USES && ref->idx < 0; ++f) {
+    Sam3AUse *o = useMine(f, me);
+    //
+    if (o != NULL && (u == NULL || (int)(o->seq - u->seq) < 0))
+      u = o;
+  }
+  if (ref->idx < 0) {
+    if (u == NULL)
+      return;
+    ref->idx = (int)(u - sam3aUses);
+  }
+  u = &sam3aUses[ref->idx];
+  u->owner = ref;
+  u->seq = __atomic_add_fetch(&sam3aUseSeq, 1, __ATOMIC_RELAXED);
+  u->obj = obj;
+  u->next = NULL;
+  u->gone = u->unlinked = u->destroying = u->disconnecting = 0;
+}
+
+// is the object still the one given to useBegin()?
+static int useStill(const Sam3AUseRef *ref) {
+  const Sam3AUse *u = useEntry(ref);
+  //
+  return (u == NULL || !u->gone);
+}
+
+// same result as useStill()
+static int useEnd(const Sam3AUseRef *ref) {
+  Sam3AUse *u = useEntry(ref);
+  int res = (u == NULL || !u->gone);
+  //
+  if (u != NULL)
+    __atomic_store_n(&u->thread, NULL, __ATOMIC_RELEASE);
+  return res;
+}
+
+// for a session: is there one in the structure, the same or another one?
+static int useEndHeld(const Sam3AUseRef *ref) {
+  const Sam3AUse *u = useEntry(ref);
+  int res = (u == NULL || u->gone != 1);
+  //
+  useEnd(ref);
+  return res;
+}
+
+// for a walk of the connections; returns the connection that follows 'conn'
+static Sam3AConnection *useEndNext(const Sam3AUseRef *ref,
+                                   const Sam3AConnection *conn) {
+  const Sam3AUse *u = useEntry(ref);
+  Sam3AConnection *next =
+      (u != NULL && u->unlinked ? u->next : conn->next);
+  //
+  useEnd(ref);
+  return next;
+}
+
+// 1: the object is destroyed, 2: its structure is about to hold another one
+static void useGone(const void *obj, int how) {
+  const void *me = useThread();
+  //
+  for (int f = 0; f < SAM3A_USES; ++f) {
+    Sam3AUse *u = useMine(f, me);
+    //
+    if (u != NULL && u->obj == obj)
+      u->gone = how;
+  }
+}
+
+// this connection is taken out of its list
+static void useUnlinked(const Sam3AConnection *conn) {
+  const void *me = useThread();
+  //
+  for (int f = 0; f < SAM3A_USES; ++f) {
+    Sam3AUse *u = useMine(f, me);
+    //
+    if (u == NULL)
+      continue;
+    if (u->unlinked) {
+      if (u->next == conn)
+        u->next = conn->next;
+    } else if (u->obj == conn) {
+      u->unlinked = 1;
+      u->next = conn->next;
+    }
+  }
+}
+
+// a new connection may get the address of a destroyed one
+static void useNewConn(const Sam3AConnection *conn) {
+  const void *me = useThread();
+  //
+  for (int f = 0; f < SAM3A_USES; ++f) {
+    Sam3AUse *u = useMine(f, me);
+    //
+    if (u != NULL && u->obj == conn)
+      u->obj = NULL;
+  }
+}
+
+// destroyed, and the callback that did it has not returned yet
+static int useIsGone(const Sam3AConnection *conn) {
+  const void *me = useThread();
+  //
+  for (int f = 0; f < SAM3A_USES; ++f) {
+    const Sam3AUse *u = useMine(f, me);
+    //
+    if (u != NULL && u->obj == conn && u->gone)
+      return 1;
+  }
+  return 0;
+}
+
+static void useDestroying(const Sam3AUseRef *ref) {
+  Sam3AUse *u = useEntry(ref);
+  //
+  if (u != NULL)
+    u->destroying = 1;
+}
+
+static int useIsDestroying(const void *obj) {
+  const void *me = useThread();
+  //
+  for (int f = 0; f < SAM3A_USES; ++f) {
+    const Sam3AUse *u = useMine(f, me);
+    //
+    if (u != NULL && u->obj == obj && u->destroying && !u->gone)
+      return 1;
+  }
+  return 0;
+}
+
+static void useDisconnecting(const Sam3AUseRef *ref) {
+  Sam3AUse *u = useEntry(ref);
+  //
+  if (u != NULL)
+    u->disconnecting = 1;
+}
+
+// is the session being disconnected? tells it only once
+static int useTakeDisconnecting(const Sam3ASession *ses) {
+  const void *me = useThread();
+  int res = 0;
+  //
+  for (int f = 0; f < SAM3A_USES; ++f) {
+    Sam3AUse *u = useMine(f, me);
+    //
+    if (u != NULL && u->obj == ses && u->disconnecting && !u->gone) {
+      u->disconnecting = 0;
+      res = 1;
+    }
+  }
+  return res;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 static void connDisconnect(Sam3AConnection *conn) {
   conn->cbAIOProcessorR = conn->cbAIOProcessorW = NULL;
   if (conn->aio.data != NULL) {
@@ -979,6 +1199,8 @@ static void connDisconnect(Sam3AConnection *conn) {
 }
 
 static void sesDisconnect(Sam3ASession *ses) {
+  Sam3AUseRef use;
+  //
   ses->cbAIOProcessorR = ses->cbAIOProcessorW = NULL;
   if (ses->aio.data != NULL) {
     free(ses->aio.data);
@@ -987,7 +1209,9 @@ static void sesDisconnect(Sam3ASession *ses) {
   if (!ses->cancelled && ses->fd >= 0) {
     ses->cancelled = 1;
     shutdown(ses->fd, 1); // SHUT_WR, SD_SEND: see connDisconnect()
-    for (;;) {
+    useBegin(&use, ses);
+    useDisconnecting(&use);
+    while (useStill(&use)) {
       Sam3AConnection *c = ses->connlist;
       int told;
       //
@@ -1002,31 +1226,39 @@ static void sesDisconnect(Sam3ASession *ses) {
       told = (!c->callDisconnectCB && !c->error[0]);
       if (told)
         strcpyerrc(c, "SESSION_CLOSED");
-      connDisconnect(c);
+      connDisconnect(c); // no callback of its own when it is to be told
       if (told && c->cb.cbError != NULL)
         c->cb.cbError(c); // last use of 'c': it can be closed there
     }
-    if (ses->callDisconnectCB && ses->cb.cbDisconnected != NULL)
+    if (useEnd(&use) && ses->callDisconnectCB && ses->cb.cbDisconnected != NULL)
       ses->cb.cbDisconnected(ses);
   }
 }
 
 static void sesError(Sam3ASession *ses, const char *errstr) {
+  Sam3AUseRef use;
+  //
   if (errstr == NULL || !errstr[0])
     errstr = "I2P_ERROR";
   strcpyerrs(ses, errstr);
+  useBegin(&use, ses);
   if (ses->cb.cbError != NULL)
     ses->cb.cbError(ses);
-  sesDisconnect(ses);
+  if (useEnd(&use))
+    sesDisconnect(ses);
 }
 
 static void connError(Sam3AConnection *conn, const char *errstr) {
+  Sam3AUseRef use;
+  //
   if (errstr == NULL || !errstr[0])
     errstr = "I2P_ERROR";
   strcpyerrc(conn, errstr);
+  useBegin(&use, conn);
   if (conn->cb.cbError != NULL)
     conn->cb.cbError(conn);
-  connDisconnect(conn);
+  if (useEnd(&use))
+    connDisconnect(conn);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1355,6 +1587,7 @@ int sam3aCreateSessionEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
   if (ses != NULL) {
     // int complete = 0;
     //
+    useGone(ses, 2);
     memset(ses, 0, sizeof(Sam3ASession));
     ses->fd = -1;
     if (cb != NULL)
@@ -1409,6 +1642,58 @@ int sam3aCreateSessionEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+static void connUnlink(Sam3AConnection *conn) {
+  for (Sam3AConnection *p = NULL, *c = conn->ses->connlist; c != NULL;
+       p = c, c = c->next) {
+    if (c == conn) {
+      // got it!
+      if (p == NULL)
+        c->ses->connlist = c->next;
+      else
+        p->next = c->next;
+      break;
+    }
+  }
+}
+
+static void connClose(Sam3AConnection *conn) {
+  Sam3AUseRef use, suse;
+  //
+  if (useIsDestroying(conn)) {
+    // its cbDestroy closes it again, or closes the session: it only leaves the
+    // list now, the rest is done when cbDestroy returns
+    connUnlink(conn);
+    useUnlinked(conn);
+    return;
+  }
+  useBegin(&use, conn);
+  useBegin(&suse, conn->ses);
+  connDisconnect(conn);
+  if (!useStill(&use)) { // closed by its cbDisconnected
+    useEnd(&suse);
+    useEnd(&use);
+    return;
+  }
+  if (conn->fd >= 0) {
+    sam3aCloseSocket(conn->fd);
+    conn->fd = -1;
+  }
+  useDestroying(&use);
+  if (conn->cb.cbDestroy != NULL)
+    conn->cb.cbDestroy(conn);
+  if (useEnd(&suse)) // a closed session has no list any more
+    connUnlink(conn);
+  useUnlinked(conn);
+  useEnd(&use);
+  if (conn->params != NULL) {
+    free(conn->params);
+    conn->params = NULL;
+  }
+  useGone(conn, 1);
+  memset(conn, 0, sizeof(Sam3AConnection));
+  free(conn);
+}
+
 int sam3aCancelSession(Sam3ASession *ses) {
   if (ses != NULL) {
     sesDisconnect(ses);
@@ -1417,31 +1702,51 @@ int sam3aCancelSession(Sam3ASession *ses) {
   return -1;
 }
 
+// nothing to do when cbDestroy of the session closes it again
 int sam3aCloseSession(Sam3ASession *ses) {
-  if (ses != NULL) {
-    sam3aCancelSession(ses);
-    while (ses->connlist != NULL)
-      sam3aCloseConnection(ses->connlist);
+  Sam3AUseRef use;
+  char *params;
+  //
+  if (ses != NULL && !useIsDestroying(ses)) {
+    useBegin(&use, ses);
+    sesDisconnect(ses);
+    while (useStill(&use) && ses->connlist != NULL)
+      connClose(ses->connlist);
+    // closed while it was being disconnected: cbDisconnected was still to come
+    if (useStill(&use) && useTakeDisconnecting(ses) && ses->callDisconnectCB &&
+        ses->cb.cbDisconnected != NULL)
+      ses->cb.cbDisconnected(ses);
+    if (!useStill(&use)) { // closed or created again by a callback
+      useEnd(&use);
+      return 0;
+    }
     if (ses->fd >= 0) {
       sam3aCloseSocket(ses->fd);
       ses->fd = -1;
     }
+    params = ses->params;
+    useDestroying(&use);
     if (ses->cb.cbDestroy != NULL)
       ses->cb.cbDestroy(ses);
+    if (!useEnd(&use)) { // created again by cbDestroy
+      free(params);
+      return 0;
+    }
     if (ses->params != NULL) {
       free(ses->params);
       ses->params = NULL;
     }
+    useGone(ses, 1);
     memset(ses, 0, sizeof(Sam3ASession));
-    ses->fd = -1; // closing it again does nothing
-    return 0;
+    ses->fd = -1; // not active any more, closing it again does nothing
   }
-  return -1;
+  return (ses != NULL ? 0 : -1);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 static void aioSesKeyGenChecker(Sam3ASession *ses) {
   SAMFieldList *rep = sam3aParseReply(ses->aio.data);
+  Sam3AUseRef use;
   //
   if (rep == NULL) {
     sesError(ses, NULL);
@@ -1457,9 +1762,11 @@ static void aioSesKeyGenChecker(Sam3ASession *ses) {
       strncpy(ses->privkey, priv, sizeof(ses->privkey) - 1);
       ses->privkey[sizeof(ses->privkey) - 1] = 0;
       sam3aFreeFieldList(rep);
+      useBegin(&use, ses);
       if (ses->cb.cbCreated != NULL)
         ses->cb.cbCreated(ses);
-      sam3aCancelSession(ses);
+      if (useEnd(&use))
+        sam3aCancelSession(ses);
       return;
     }
   }
@@ -1478,6 +1785,7 @@ static void aioSesKeyGenHandshacked(Sam3ASession *ses) {
 int sam3aGenerateKeysEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
                         const char *hostname, int port, int timeoutms) {
   if (ses != NULL) {
+    useGone(ses, 2);
     memset(ses, 0, sizeof(Sam3ASession));
     ses->fd = -1;
     if (cb != NULL)
@@ -1514,6 +1822,7 @@ int sam3aGenerateKeysEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
 ////////////////////////////////////////////////////////////////////////////////
 static void aioSesNameResChecker(Sam3ASession *ses) {
   SAMFieldList *rep = sam3aParseReply(ses->aio.data);
+  Sam3AUseRef use;
   //
   if (rep == NULL) {
     sesError(ses, NULL);
@@ -1528,9 +1837,11 @@ static void aioSesNameResChecker(Sam3ASession *ses) {
         strncpy(ses->destkey, pub, sizeof(ses->destkey) - 1);
         ses->destkey[sizeof(ses->destkey) - 1] = 0;
         sam3aFreeFieldList(rep);
+        useBegin(&use, ses);
         if (ses->cb.cbCreated != NULL)
           ses->cb.cbCreated(ses);
-        sam3aCancelSession(ses);
+        if (useEnd(&use))
+          sam3aCancelSession(ses);
         return;
       }
       sam3aFreeFieldList(rep);
@@ -1557,6 +1868,7 @@ int sam3aNameLookupEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
                       const char *hostname, int port, const char *name,
                       int timeoutms) {
   if (ses != NULL) {
+    useGone(ses, 2);
     memset(ses, 0, sizeof(Sam3ASession));
     ses->fd = -1;
     if (cb != NULL)
@@ -1672,6 +1984,7 @@ aioConnSendCmdWaitReply(Sam3AConnection *conn,
 
 ////////////////////////////////////////////////////////////////////////////////
 static void aioConnDataReader(Sam3AConnection *conn) {
+  Sam3AUseRef use;
   char *buf = NULL;
   int bufsz = 0;
   //
@@ -1717,8 +2030,11 @@ static void aioConnDataReader(Sam3AConnection *conn) {
       return;
     }
     //
+    useBegin(&use, conn);
     if (conn->cb.cbRead != NULL)
       conn->cb.cbRead(conn, buf, rd);
+    if (!useEnd(&use))
+      break;
   }
   free(buf);
 }
@@ -1810,6 +2126,7 @@ static void aioConnConnected(Sam3AConnection *conn) {
 ////////////////////////////////////////////////////////////////////////////////
 static void aioConnConnectChecker(Sam3AConnection *conn) {
   SAMFieldList *rep = sam3aParseReply(conn->aio.data);
+  Sam3AUseRef use;
   //
   if (rep == NULL) {
     connError(conn, NULL);
@@ -1827,10 +2144,12 @@ static void aioConnConnectChecker(Sam3AConnection *conn) {
     conn->cbAIOProcessorR = aioConnDataReader;
     conn->cbAIOProcessorW = aioConnDataWriter;
     conn->aio.dataPos = conn->aio.dataUsed = 0;
+    useBegin(&use, conn);
     if (conn->cb.cbConnected != NULL)
       conn->cb.cbConnected(conn);
     // indicate that we are ready for new data
-    if (sam3aIsActiveConnection(conn) && conn->cb.cbSent != NULL)
+    if (useEnd(&use) && sam3aIsActiveConnection(conn) &&
+        conn->cb.cbSent != NULL)
       conn->cb.cbSent(conn);
   }
 }
@@ -1865,6 +2184,7 @@ Sam3AConnection *sam3aStreamConnectEx(Sam3ASession *ses,
     if ((conn->fd = sam3aConnect(ses->ip, ses->port, NULL)) < 0)
       goto error;
     //
+    useNewConn(conn);
     conn->ses = ses;
     conn->next = ses->connlist;
     ses->connlist = conn;
@@ -1881,6 +2201,7 @@ Sam3AConnection *sam3aStreamConnectEx(Sam3ASession *ses,
 ////////////////////////////////////////////////////////////////////////////////
 static void aioConnAcceptCheckerA(Sam3AConnection *conn) {
   SAMFieldList *rep = sam3aParseReply(conn->aio.data);
+  Sam3AUseRef use;
   //
   if (rep != NULL || !sam3aIsValidPubKey(conn->aio.data)) {
     sam3aFreeFieldList(rep);
@@ -1894,10 +2215,11 @@ static void aioConnAcceptCheckerA(Sam3AConnection *conn) {
   conn->cbAIOProcessorR = aioConnDataReader;
   conn->cbAIOProcessorW = aioConnDataWriter;
   conn->aio.dataPos = conn->aio.dataUsed = 0;
+  useBegin(&use, conn);
   if (conn->cb.cbAccepted != NULL)
     conn->cb.cbAccepted(conn);
   // indicate that we are ready for new data
-  if (sam3aIsActiveConnection(conn) && conn->cb.cbSent != NULL)
+  if (useEnd(&use) && sam3aIsActiveConnection(conn) && conn->cb.cbSent != NULL)
     conn->cb.cbSent(conn);
 }
 
@@ -1963,6 +2285,7 @@ Sam3AConnection *sam3aStreamAcceptEx(Sam3ASession *ses,
     if ((conn->fd = sam3aConnect(ses->ip, ses->port, NULL)) < 0)
       goto error;
     //
+    useNewConn(conn);
     conn->ses = ses;
     conn->next = ses->connlist;
     ses->connlist = conn;
@@ -2106,7 +2429,7 @@ int sam3aIsHaveActiveConnections(const Sam3ASession *ses) {
 
 ////////////////////////////////////////////////////////////////////////////////
 int sam3aCancelConnection(Sam3AConnection *conn) {
-  if (conn != NULL) {
+  if (conn != NULL && !useIsGone(conn)) {
     connDisconnect(conn);
     return 0;
   }
@@ -2114,31 +2437,8 @@ int sam3aCancelConnection(Sam3AConnection *conn) {
 }
 
 int sam3aCloseConnection(Sam3AConnection *conn) {
-  if (conn != NULL) {
-    sam3aCancelConnection(conn);
-    if (conn->fd >= 0) {
-      sam3aCloseSocket(conn->fd);
-      conn->fd = -1;
-    }
-    if (conn->cb.cbDestroy != NULL)
-      conn->cb.cbDestroy(conn);
-    for (Sam3AConnection *p = NULL, *c = conn->ses->connlist; c != NULL;
-         p = c, c = c->next) {
-      if (c == conn) {
-        // got it!
-        if (p == NULL)
-          c->ses->connlist = c->next;
-        else
-          p->next = c->next;
-        break;
-      }
-    }
-    if (conn->params != NULL) {
-      free(conn->params);
-      conn->params = NULL;
-    }
-    memset(conn, 0, sizeof(Sam3AConnection));
-    free(conn);
+  if (conn != NULL && !useIsGone(conn)) {
+    connClose(conn);
     return 0;
   }
   return -1;
@@ -2364,12 +2664,14 @@ static void sesCheckTimeouts(Sam3ASession *ses) {
   // read once: what a callback starts here is not over yet
   uint32_t now = sam3aNowMs();
   Sam3AConnection *c;
+  Sam3AUseRef use;
   //
   if (!ses->callDisconnectCB && sam3aIsExpired(ses->timeoutms, now)) {
     sesError(ses, "TIMEOUT");
     return;
   }
   // the callback may change the list: start again after each one
+  useBegin(&use, ses);
   do {
     for (c = ses->connlist; c != NULL; c = c->next) {
       if (sam3aIsActiveConnection(c) && !c->callDisconnectCB &&
@@ -2378,7 +2680,8 @@ static void sesCheckTimeouts(Sam3ASession *ses) {
         break;
       }
     }
-  } while (c != NULL);
+  } while (c != NULL && useStill(&use));
+  useEnd(&use);
 }
 
 // has the bridge closed the socket of a created STREAM session?
@@ -2469,6 +2772,30 @@ static int sam3aPutInSets(int fd, int *maxfd, fd_set *rds, fd_set *wrs,
   return res;
 }
 
+// end what is to be ended before the session is put in the sets; returns 0
+// when a callback destroyed the session, its structure is not to be used then
+static int sesCheckBeforeSets(Sam3ASession *ses, int checked) {
+  Sam3AUseRef use;
+  //
+  useBegin(&use, ses);
+  sesCheckTimeouts(ses);
+#ifndef _WIN32
+  if (checked && useStill(&use) && sam3aIsActiveSession(ses) &&
+      ses->fd >= FD_SETSIZE) {
+    // no set can tell anything about this session: told at once, nothing of
+    // it is in the sets
+    sesDatagramMode(ses);
+    if (sesBridgeGone(ses))
+      sesDisconnect(ses);
+    else if (ses->cbAIOProcessorR != NULL || ses->cbAIOProcessorW != NULL)
+      sesError(ses, "FD_SETSIZE");
+  }
+#else
+  (void)checked;
+#endif
+  return useEndHeld(&use);
+}
+
 static int addSessionToSets(Sam3ASession *ses, int maxfd, fd_set *rds,
                             fd_set *wrs, fd_set *exs, int checked) {
 #ifdef _WIN32
@@ -2481,24 +2808,13 @@ static int addSessionToSets(Sam3ASession *ses, int maxfd, fd_set *rds,
   //
   if (ses == NULL)
     return -1;
-  if (sam3aIsActiveSession(ses))
-    sesCheckTimeouts(ses);
+  if (sam3aIsActiveSession(ses) && !sesCheckBeforeSets(ses, checked))
+    return maxfd;
   if (!sam3aIsActiveSession(ses))
     return maxfd;
   sesDatagramMode(ses);
   gone = sesBridgeGone(ses);
 #ifndef _WIN32
-  if (checked && ses->fd >= FD_SETSIZE && gone) {
-    sesDisconnect(ses);
-    return maxfd;
-  }
-  if (checked && ses->fd >= FD_SETSIZE &&
-      (ses->cbAIOProcessorR != NULL || ses->cbAIOProcessorW != NULL)) {
-    // no set can tell anything about this session: told at once, nothing of
-    // it is in the sets
-    sesError(ses, "FD_SETSIZE");
-    return maxfd;
-  }
   wake = (!checked || ses->fd < FD_SETSIZE ? ses->fd : -1);
 #endif
   // the exception set is for a connect() in progress: Windows reports its
@@ -2566,29 +2882,39 @@ int sam3aAddSessionToFDSEx(Sam3ASession *ses, int maxfd, fd_set *rds,
 static void processSession(Sam3ASession *ses, fd_set *rds, fd_set *wrs,
                            fd_set *exs, int checked) {
   if (sam3aIsActiveSession(ses)) {
+    Sam3AUseRef use;
+    //
+    useBegin(&use, ses);
     sesDatagramMode(ses);
     if (ses->fd >= 0 && !ses->cancelled && ses->cbAIOProcessorR != NULL &&
         sam3aIsInSet(ses->fd, rds, checked))
       ses->cbAIOProcessorR(ses);
     // the end of a connect() is processed once, whichever set reports it
-    if (ses->fd >= 0 && !ses->cancelled && ses->cbAIOProcessorW != NULL &&
+    if (useStill(&use) && ses->fd >= 0 && !ses->cancelled &&
+        ses->cbAIOProcessorW != NULL &&
         (sam3aIsInSet(ses->fd, wrs, checked) ||
          (ses->cbAIOProcessorW == aioSesConnected &&
           sam3aIsInSet(ses->fd, exs, checked))))
       ses->cbAIOProcessorW(ses);
     //
-    for (Sam3AConnection *c = ses->connlist; c != NULL; c = c->next) {
+    for (Sam3AConnection *c = (useStill(&use) ? ses->connlist : NULL);
+         c != NULL;) {
+      Sam3AUseRef cuse;
+      //
+      useBegin(&cuse, c);
 #ifndef _WIN32
       // cannot be in the sets, see addSessionToSets()
       if (checked && c->fd >= FD_SETSIZE && sam3aIsActiveConnection(c)) {
         connError(c, "FD_SETSIZE");
+        c = useEndNext(&cuse, c);
         continue;
       }
 #endif
       if (c->fd >= 0 && !c->cancelled && c->cbAIOProcessorR != NULL &&
           sam3aIsInSet(c->fd, rds, checked))
         c->cbAIOProcessorR(c);
-      if (c->fd >= 0 && !c->cancelled && c->cbAIOProcessorW != NULL &&
+      if (useStill(&cuse) && c->fd >= 0 && !c->cancelled &&
+          c->cbAIOProcessorW != NULL &&
           (sam3aIsInSet(c->fd, wrs, checked) ||
            // data queued during this pass (a reply sent from cbRead): try to
            // write it now, an idle stream is not in the write set
@@ -2597,10 +2923,11 @@ static void processSession(Sam3ASession *ses, fd_set *rds, fd_set *wrs,
            (c->cbAIOProcessorW == aioConnConnected &&
             sam3aIsInSet(c->fd, exs, checked))))
         c->cbAIOProcessorW(c);
+      c = useEndNext(&cuse, c);
     }
-    if (sam3aIsActiveSession(ses))
+    if (useStill(&use) && sam3aIsActiveSession(ses))
       sesCheckTimeouts(ses);
-    if (sesBridgeGone(ses))
+    if (useEnd(&use) && sesBridgeGone(ses))
       sesDisconnect(ses);
   }
 }

@@ -45,12 +45,6 @@ extern "C" {
 #endif
 
 ////////////////////////////////////////////////////////////////////////////////
-/*
- * TODO:
- *   [.] block sam3aClose*() in callbacks
- */
-
-////////////////////////////////////////////////////////////////////////////////
 extern int libsam3a_debug;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -253,6 +247,11 @@ extern int sam3aIsHaveActiveConnections(const Sam3ASession *ses);
  * closing a closed session again does nothing. 'ses' must have gone through
  * one of the create functions: in a structure that was only cleared, fd 0
  * is taken for its socket
+ * can be called from any callback, of this session or not: cbDestroy is called
+ * before it returns, and the library uses neither 'ses' nor its connections
+ * when the callback returns. a new session can be created in the structure, or
+ * the structure freed, right after the call (not from cbDestroy: the library
+ * clears the structure when cbDestroy returns, unless it holds a new session)
  */
 extern int sam3aCloseSession(Sam3ASession *ses);
 
@@ -304,6 +303,9 @@ sam3aStreamAccept(Sam3ASession *ses, const Sam3AConnectionCallbacks *cb) {
  * 'conn' must be properly initialized
  * 'conn' is invalid after call
  * the socket is closed: conn->fd is -1 in cbDestroy
+ * can be called from any callback, of this connection or not: cbDestroy is
+ * called before it returns, and the library does not use 'conn' when the
+ * callback returns
  */
 extern int sam3aCloseConnection(Sam3AConnection *conn);
 
