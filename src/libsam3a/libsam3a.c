@@ -872,53 +872,82 @@ static inline void strcpyerrc(Sam3AConnection *conn, const char *errstr) {
 // noted here around the callbacks after which the library goes on, and the
 // functions that destroy an object or create a session mark it, so that the
 // library leaves it alone once the callback has returned.
-// one table per thread (a callback runs in the thread of the call), outside
-// the structures (those of the sessions belong to the application, which may
-// copy, clear or free them) and without pointers to the stack (a callback may
-// not return). when the table is full the oldest entry is given up: its object
-// is then taken for still there.
-#define SAM3A_USES (64)
+// the table is outside the structures (those of the sessions belong to the
+// application, which may copy, clear or free them) and has no pointer to the
+// stack that is followed (a callback may not return). a thread only touches
+// its own entries: a callback runs in the thread of the call. when there is no
+// free entry a thread gives its oldest one up: the object is then taken for
+// still there.
+#define SAM3A_USES (256)
 
 typedef struct Sam3AUseRef {
-  int idx;
+  int idx; // <0: no entry
 } Sam3AUseRef;
 
 typedef struct {
-  const Sam3AUseRef *owner; // NULL: free entry
-  unsigned seq;             // to find the oldest entry
-  const void *obj;          // session or connection
-  Sam3AConnection *next;    // connection out of its list: the following one
+  const void *thread; // NULL: free entry; the only field that threads share
+  const Sam3AUseRef *owner;
+  unsigned seq;           // to find the oldest entry
+  const void *obj;        // session or connection
+  Sam3AConnection *next;  // connection out of its list: the following one
   char gone;          // destroyed, or the structure holds another session
   char unlinked;      // connection out of its list, 'next' is set
   char destroying;    // cbDestroy is running
   char disconnecting; // session: cbDisconnected comes after the connections
 } Sam3AUse;
 
-static __thread Sam3AUse sam3aUses[SAM3A_USES];
-static __thread unsigned sam3aUseSeq = 0;
+static Sam3AUse sam3aUses[SAM3A_USES];
+static unsigned sam3aUseSeq = 0;
 
-// NULL: the entry was given up
-static Sam3AUse *useEntry(const Sam3AUseRef *ref) {
-  return (sam3aUses[ref->idx].owner == ref ? &sam3aUses[ref->idx] : NULL);
+// errno has another address in each thread: no thread library is needed
+static const void *useThread(void) { return (const void *)&errno; }
+
+// entry 'f' if it belongs to this thread
+static Sam3AUse *useMine(int f, const void *me) {
+  return (__atomic_load_n(&sam3aUses[f].thread, __ATOMIC_ACQUIRE) == me
+              ? &sam3aUses[f]
+              : NULL);
 }
 
-static Sam3AUse *useBegin(Sam3AUseRef *ref, const void *obj) {
-  int idx = 0;
+// NULL: no entry, or it was given up
+static Sam3AUse *useEntry(const Sam3AUseRef *ref) {
+  Sam3AUse *u = (ref->idx >= 0 ? useMine(ref->idx, useThread()) : NULL);
   //
-  for (int f = 0; f < SAM3A_USES; ++f) {
-    if (sam3aUses[f].owner == NULL) {
-      idx = f;
-      break;
-    }
-    if ((int)(sam3aUses[f].seq - sam3aUses[idx].seq) < 0)
-      idx = f;
+  return (u != NULL && u->owner == ref ? u : NULL);
+}
+
+static void useBegin(Sam3AUseRef *ref, const void *obj) {
+  const void *me = useThread();
+  int first = (int)(((uintptr_t)me >> 4) % SAM3A_USES);
+  Sam3AUse *u = NULL;
+  //
+  ref->idx = -1;
+  for (int n = 0; n < SAM3A_USES && ref->idx < 0; ++n) {
+    int f = (first + n) % SAM3A_USES;
+    const void *nobody = NULL;
+    //
+    if (__atomic_load_n(&sam3aUses[f].thread, __ATOMIC_RELAXED) == NULL &&
+        __atomic_compare_exchange_n(&sam3aUses[f].thread, &nobody, me, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+      ref->idx = f;
   }
-  memset(&sam3aUses[idx], 0, sizeof(sam3aUses[idx]));
-  sam3aUses[idx].owner = ref;
-  sam3aUses[idx].seq = ++sam3aUseSeq;
-  sam3aUses[idx].obj = obj;
-  ref->idx = idx;
-  return &sam3aUses[idx];
+  for (int f = 0; f < SAM3A_USES && ref->idx < 0; ++f) {
+    Sam3AUse *o = useMine(f, me);
+    //
+    if (o != NULL && (u == NULL || (int)(o->seq - u->seq) < 0))
+      u = o;
+  }
+  if (ref->idx < 0) {
+    if (u == NULL)
+      return;
+    ref->idx = (int)(u - sam3aUses);
+  }
+  u = &sam3aUses[ref->idx];
+  u->owner = ref;
+  u->seq = __atomic_add_fetch(&sam3aUseSeq, 1, __ATOMIC_RELAXED);
+  u->obj = obj;
+  u->next = NULL;
+  u->gone = u->unlinked = u->destroying = u->disconnecting = 0;
 }
 
 // is the object still the one given to useBegin()?
@@ -930,11 +959,11 @@ static int useStill(const Sam3AUseRef *ref) {
 
 // same result as useStill()
 static int useEnd(const Sam3AUseRef *ref) {
-  int res = useStill(ref);
   Sam3AUse *u = useEntry(ref);
+  int res = (u == NULL || !u->gone);
   //
   if (u != NULL)
-    u->owner = NULL;
+    __atomic_store_n(&u->thread, NULL, __ATOMIC_RELEASE);
   return res;
 }
 
@@ -951,17 +980,25 @@ static Sam3AConnection *useEndNext(const Sam3AUseRef *ref,
 
 // the object is destroyed, or its structure is about to hold another one
 static void useGone(const void *obj) {
+  const void *me = useThread();
+  //
   for (int f = 0; f < SAM3A_USES; ++f) {
-    if (sam3aUses[f].obj == obj)
-      sam3aUses[f].gone = 1;
+    Sam3AUse *u = useMine(f, me);
+    //
+    if (u != NULL && u->obj == obj)
+      u->gone = 1;
   }
 }
 
 // this connection is taken out of its list
 static void useUnlinked(const Sam3AConnection *conn) {
+  const void *me = useThread();
+  //
   for (int f = 0; f < SAM3A_USES; ++f) {
-    Sam3AUse *u = &sam3aUses[f];
+    Sam3AUse *u = useMine(f, me);
     //
+    if (u == NULL)
+      continue;
     if (u->unlinked) {
       if (u->next == conn)
         u->next = conn->next;
@@ -974,41 +1011,64 @@ static void useUnlinked(const Sam3AConnection *conn) {
 
 // a new connection may get the address of a destroyed one
 static void useNewConn(const Sam3AConnection *conn) {
+  const void *me = useThread();
+  //
   for (int f = 0; f < SAM3A_USES; ++f) {
-    if (sam3aUses[f].obj == conn)
-      sam3aUses[f].obj = NULL;
+    Sam3AUse *u = useMine(f, me);
+    //
+    if (u != NULL && u->obj == conn)
+      u->obj = NULL;
   }
 }
 
 // destroyed, and the callback that did it has not returned yet
 static int useIsGone(const Sam3AConnection *conn) {
+  const void *me = useThread();
+  //
   for (int f = 0; f < SAM3A_USES; ++f) {
-    const Sam3AUse *u = &sam3aUses[f];
+    const Sam3AUse *u = useMine(f, me);
     //
-    if (u->owner != NULL && u->obj == conn && u->gone)
+    if (u != NULL && u->obj == conn && u->gone)
       return 1;
   }
   return 0;
 }
 
+static void useDestroying(const Sam3AUseRef *ref) {
+  Sam3AUse *u = useEntry(ref);
+  //
+  if (u != NULL)
+    u->destroying = 1;
+}
+
 static int useIsDestroying(const void *obj) {
+  const void *me = useThread();
+  //
   for (int f = 0; f < SAM3A_USES; ++f) {
-    const Sam3AUse *u = &sam3aUses[f];
+    const Sam3AUse *u = useMine(f, me);
     //
-    if (u->owner != NULL && u->obj == obj && u->destroying && !u->gone)
+    if (u != NULL && u->obj == obj && u->destroying && !u->gone)
       return 1;
   }
   return 0;
+}
+
+static void useDisconnecting(const Sam3AUseRef *ref) {
+  Sam3AUse *u = useEntry(ref);
+  //
+  if (u != NULL)
+    u->disconnecting = 1;
 }
 
 // is the session being disconnected? tells it only once
 static int useTakeDisconnecting(const Sam3ASession *ses) {
+  const void *me = useThread();
   int res = 0;
   //
   for (int f = 0; f < SAM3A_USES; ++f) {
-    Sam3AUse *u = &sam3aUses[f];
+    Sam3AUse *u = useMine(f, me);
     //
-    if (u->owner != NULL && u->obj == ses && u->disconnecting && !u->gone) {
+    if (u != NULL && u->obj == ses && u->disconnecting && !u->gone) {
       u->disconnecting = 0;
       res = 1;
     }
@@ -1042,7 +1102,8 @@ static void sesDisconnect(Sam3ASession *ses) {
   if (!ses->cancelled && ses->fd >= 0) {
     ses->cancelled = 1;
     shutdown(ses->fd, SHUT_RDWR);
-    useBegin(&use, ses)->disconnecting = 1;
+    useBegin(&use, ses);
+    useDisconnecting(&use);
     for (Sam3AConnection *c = ses->connlist; c != NULL;) {
       Sam3AUseRef cuse;
       //
@@ -1468,7 +1529,6 @@ static void connUnlink(Sam3AConnection *conn) {
 
 static void connClose(Sam3AConnection *conn) {
   Sam3AUseRef use, suse;
-  Sam3AUse *u;
   //
   if (useIsDestroying(conn)) {
     // its cbDestroy closes it again, or closes the session: it only leaves the
@@ -1485,8 +1545,7 @@ static void connClose(Sam3AConnection *conn) {
     useEnd(&use);
     return;
   }
-  if ((u = useEntry(&use)) != NULL)
-    u->destroying = 1;
+  useDestroying(&use);
   if (conn->cb.cbDestroy != NULL)
     conn->cb.cbDestroy(conn);
   if (useEnd(&suse)) // a closed session has no list any more
@@ -1514,7 +1573,6 @@ int sam3aCancelSession(Sam3ASession *ses) {
 int sam3aCloseSession(Sam3ASession *ses) {
   if (ses != NULL && !useIsDestroying(ses)) {
     Sam3AUseRef use;
-    Sam3AUse *u;
     char *params;
     //
     useBegin(&use, ses);
@@ -1530,8 +1588,7 @@ int sam3aCloseSession(Sam3ASession *ses) {
       return -1;
     }
     params = ses->params;
-    if ((u = useEntry(&use)) != NULL)
-      u->destroying = 1;
+    useDestroying(&use);
     if (ses->cb.cbDestroy != NULL)
       ses->cb.cbDestroy(ses);
     if (!useEnd(&use)) { // created again by cbDestroy
