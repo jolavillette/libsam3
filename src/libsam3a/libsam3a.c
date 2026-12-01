@@ -826,6 +826,69 @@ static void sesDisconnect(Sam3ASession *ses) {
   }
 }
 
+// closing from a callback: the library is still at work on the session and
+// on its connections when a callback runs, so sam3aCloseSession() and
+// sam3aCloseConnection() only cancel and mark while ioDepth > 0; the
+// destruction is done by sesLeave() when the outermost library call returns
+static void connDestroy(Sam3AConnection *conn) {
+  if (conn->cb.cbDestroy != NULL)
+    conn->cb.cbDestroy(conn);
+  for (Sam3AConnection *p = NULL, *c = conn->ses->connlist; c != NULL;
+       p = c, c = c->next) {
+    if (c == conn) {
+      // got it!
+      if (p == NULL)
+        c->ses->connlist = c->next;
+      else
+        p->next = c->next;
+      break;
+    }
+  }
+  if (conn->params != NULL) {
+    free(conn->params);
+    conn->params = NULL;
+  }
+  memset(conn, 0, sizeof(Sam3AConnection));
+  free(conn);
+}
+
+static void sesDestroy(Sam3ASession *ses) {
+  while (ses->connlist != NULL) {
+    connDisconnect(ses->connlist);
+    connDestroy(ses->connlist);
+  }
+  if (ses->cb.cbDestroy != NULL)
+    ses->cb.cbDestroy(ses);
+  if (ses->params != NULL) {
+    free(ses->params);
+    ses->params = NULL;
+  }
+  memset(ses, 0, sizeof(Sam3ASession));
+}
+
+static void sesEnter(Sam3ASession *ses) { ++ses->ioDepth; }
+
+static void sesLeave(Sam3ASession *ses) {
+  if (--ses->ioDepth > 0)
+    return;
+  // a cbDestroy may close something else: still deferred, and taken below
+  ses->ioDepth = 1;
+  for (;;) {
+    Sam3AConnection *c = ses->connlist;
+    //
+    while (c != NULL && !c->closeDeferred)
+      c = c->next;
+    if (c == NULL)
+      break;
+    connDestroy(c);
+  }
+  if (ses->closeDeferred) {
+    sesDestroy(ses); // clears the structure, ioDepth too
+    return;
+  }
+  ses->ioDepth = 0;
+}
+
 static void sesError(Sam3ASession *ses, const char *errstr) {
   if (errstr == NULL || !errstr[0])
     errstr = "I2P_ERROR";
@@ -1149,24 +1212,20 @@ int sam3aCreateSessionEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
 ////////////////////////////////////////////////////////////////////////////////
 int sam3aCancelSession(Sam3ASession *ses) {
   if (ses != NULL) {
+    sesEnter(ses);
     sesDisconnect(ses);
+    sesLeave(ses);
     return 0;
   }
   return -1;
 }
 
 int sam3aCloseSession(Sam3ASession *ses) {
-  if (ses != NULL) {
-    sam3aCancelSession(ses);
-    while (ses->connlist != NULL)
-      sam3aCloseConnection(ses->connlist);
-    if (ses->cb.cbDestroy != NULL)
-      ses->cb.cbDestroy(ses);
-    if (ses->params != NULL) {
-      free(ses->params);
-      ses->params = NULL;
-    }
-    memset(ses, 0, sizeof(Sam3ASession));
+  if (ses != NULL && !ses->closeDeferred) {
+    ses->closeDeferred = 1;
+    sesEnter(ses);
+    sesDisconnect(ses);
+    sesLeave(ses); // destroys the session, unless a callback is running
   }
   return -1;
 }
@@ -1756,34 +1815,24 @@ int sam3aIsHaveActiveConnections(const Sam3ASession *ses) {
 ////////////////////////////////////////////////////////////////////////////////
 int sam3aCancelConnection(Sam3AConnection *conn) {
   if (conn != NULL) {
+    Sam3ASession *ses = conn->ses;
+    //
+    sesEnter(ses);
     connDisconnect(conn);
+    sesLeave(ses);
     return 0;
   }
   return -1;
 }
 
 int sam3aCloseConnection(Sam3AConnection *conn) {
-  if (conn != NULL) {
-    sam3aCancelConnection(conn);
-    if (conn->cb.cbDestroy != NULL)
-      conn->cb.cbDestroy(conn);
-    for (Sam3AConnection *p = NULL, *c = conn->ses->connlist; c != NULL;
-         p = c, c = c->next) {
-      if (c == conn) {
-        // got it!
-        if (p == NULL)
-          c->ses->connlist = c->next;
-        else
-          p->next = c->next;
-        break;
-      }
-    }
-    if (conn->params != NULL) {
-      free(conn->params);
-      conn->params = NULL;
-    }
-    memset(conn, 0, sizeof(Sam3AConnection));
-    free(conn);
+  if (conn != NULL && !conn->closeDeferred) {
+    Sam3ASession *ses = conn->ses;
+    //
+    conn->closeDeferred = 1;
+    sesEnter(ses);
+    connDisconnect(conn);
+    sesLeave(ses); // destroys the connection, unless a callback is running
   }
   return -1;
 }
@@ -1830,6 +1879,7 @@ int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
 
 void sam3aProcessSessionIO(Sam3ASession *ses, fd_set *rds, fd_set *wrs) {
   if (sam3aIsActiveSession(ses)) {
+    sesEnter(ses);
     if (ses->fd >= 0 && !ses->cancelled && ses->cbAIOProcessorR != NULL &&
         rds != NULL && FD_ISSET(ses->fd, rds))
       ses->cbAIOProcessorR(ses);
@@ -1845,5 +1895,6 @@ void sam3aProcessSessionIO(Sam3ASession *ses, fd_set *rds, fd_set *wrs) {
           wrs != NULL && FD_ISSET(c->fd, wrs))
         c->cbAIOProcessorW(c);
     }
+    sesLeave(ses);
   }
 }
