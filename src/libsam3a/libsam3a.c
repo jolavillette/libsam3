@@ -152,7 +152,8 @@ static int sam3aSocketSetTimeoutReceive (int fd, int timeoutms) {
 */
 
 // 'timeoutms' of the sessions and connections holds the time at which the
-// wait ends, on a millisecond clock that wraps around; -1: no limit
+// wait ends, on a millisecond clock that wraps around; 0, as in a cleared
+// structure: no limit
 static uint32_t sam3aNowMs(void) {
 #ifdef _WIN32
   return (uint32_t)GetTickCount();
@@ -166,16 +167,16 @@ static uint32_t sam3aNowMs(void) {
 }
 
 static int sam3aDeadline(int timeoutms) {
-  int d;
+  uint32_t d;
   //
   if (timeoutms <= 0)
-    return -1;
-  d = (int)(sam3aNowMs() + (uint32_t)timeoutms);
-  return (d == -1 ? 0 : d);
+    return 0;
+  d = sam3aNowMs() + (uint32_t)timeoutms;
+  return (d != 0 ? (int)d : 1);
 }
 
-static int sam3aIsExpired(int deadline) {
-  return (deadline != -1 && (int32_t)(sam3aNowMs() - (uint32_t)deadline) >= 0);
+static int sam3aIsExpired(int deadline, uint32_t now) {
+  return (deadline != 0 && (int32_t)(now - (uint32_t)deadline) >= 0);
 }
 
 static int sam3aBytesAvail(int fd) {
@@ -1696,6 +1697,7 @@ static void aioConnAcceptChecker(Sam3AConnection *conn) {
     conn->cbAIOProcessorR = aioConnCmdReplyReader;
     conn->cbAIOProcessorW = NULL;
     conn->aio.cbReplyCheckConn = aioConnAcceptCheckerA;
+    conn->timeoutms = 0; // a peer may come at any time
   }
 }
 
@@ -1818,9 +1820,11 @@ int sam3aCloseConnection(Sam3AConnection *conn) {
 ////////////////////////////////////////////////////////////////////////////////
 // end with cbError what is not established in time
 static void sesCheckTimeouts(Sam3ASession *ses) {
+  // read once: what a callback starts here is not over yet
+  uint32_t now = sam3aNowMs();
   Sam3AConnection *c;
   //
-  if (!ses->callDisconnectCB && sam3aIsExpired(ses->timeoutms)) {
+  if (!ses->callDisconnectCB && sam3aIsExpired(ses->timeoutms, now)) {
     sesError(ses, "TIMEOUT");
     return;
   }
@@ -1828,7 +1832,7 @@ static void sesCheckTimeouts(Sam3ASession *ses) {
   do {
     for (c = ses->connlist; c != NULL; c = c->next) {
       if (sam3aIsActiveConnection(c) && !c->callDisconnectCB &&
-          sam3aIsExpired(c->timeoutms)) {
+          sam3aIsExpired(c->timeoutms, now)) {
         connError(c, "TIMEOUT");
         break;
       }
