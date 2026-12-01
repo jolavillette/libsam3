@@ -2087,6 +2087,37 @@ int sam3aCloseConnection(Sam3AConnection *conn) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// has the bridge closed the socket of a created STREAM session?
+// the socket is only looked at: what can be read there answers a command of
+// the application. never waits, whatever the mode of the socket. answers only
+// when no connection is active: each of them ends on its own, after the bytes
+// the bridge wrote on it
+static int sesBridgeGone(const Sam3ASession *ses) {
+  char ch;
+  int rd;
+  //
+  if (!sam3aIsActiveSession(ses) || ses->type != SAM3A_SESSION_STREAM ||
+      !ses->callDisconnectCB || sam3aIsHaveActiveConnections(ses))
+    return 0;
+#ifdef _WIN32
+  {
+    struct timeval tv = {0, 0};
+    fd_set rds;
+    //
+    FD_ZERO(&rds);
+    FD_SET(ses->fd, &rds);
+    if (select(0, &rds, NULL, NULL, &tv) <= 0)
+      return 0;
+  }
+  rd = recv(ses->fd, &ch, 1, MSG_PEEK);
+  return (rd == 0 || (rd < 0 && WSAGetLastError() != WSAEWOULDBLOCK));
+#else
+  rd = recv(ses->fd, &ch, 1, MSG_PEEK | MSG_DONTWAIT);
+  return (rd == 0 || (rd < 0 && errno != EINTR && errno != EAGAIN &&
+                      errno != EWOULDBLOCK));
+#endif
+}
+
 int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
                          fd_set *wrs) {
   return sam3aAddSessionToFDSEx(ses, maxfd, rds, wrs, NULL);
@@ -2104,7 +2135,7 @@ int sam3aAddSessionToFDSEx(Sam3ASession *ses, int maxfd, fd_set *rds,
         FD_SET(ses->fd, exs);
       }
       //
-      if (rds != NULL && ses->cbAIOProcessorR != NULL) {
+      if (rds != NULL && (ses->cbAIOProcessorR != NULL || sesBridgeGone(ses))) {
         if (maxfd < ses->fd)
           maxfd = ses->fd;
         FD_SET(ses->fd, rds);
@@ -2183,6 +2214,7 @@ void sam3aProcessSessionIOEx(Sam3ASession *ses, fd_set *rds, fd_set *wrs,
         c->cbAIOProcessorW(c);
       c = useEndNext(&cuse, c);
     }
-    useEnd(&use);
+    if (useEnd(&use) && sesBridgeGone(ses))
+      sesDisconnect(ses);
   }
 }
