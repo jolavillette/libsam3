@@ -33,7 +33,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 
-#include "../libsam3a/libsam3a.h"
+#include "../../src/libsam3a/libsam3a.h"
 
 ////////////////////////////////////////////////////////////////////////////////
 #define KEYFILE "streams.key"
