@@ -124,8 +124,8 @@ static int isValidKey(const char *key, size_t minlen, size_t maxlen) {
 // line feed would start a command; the blanks at
 // its end (a line feed left by fgets()) are left out, those of ASCII: isspace()
 // follows the locale and would cut UTF-8.
-// a list of options only has to stay on its line; the end of line that it ends
-// with (a line read from a file) is left out
+// a list of options only has to stay on its line: it is kept up to its first
+// line feed, after which only blanks are accepted
 #define SAM3A_ARGUMENT_MAX (1024 * 1024)
 
 static char *sam3aDupArgument(const char *str, int isname) {
@@ -138,17 +138,15 @@ static char *sam3aDupArgument(const char *str, int isname) {
                        (str[len - 1] >= '\t' && str[len - 1] <= '\r')))
       --len;
   } else {
-    while (len > 0 && str[len - 1] == '\n') {
-      --len;
-      if (len > 0 && str[len - 1] == '\r')
-        --len;
-    }
+    len = strcspn(str, "\n");
+    if (str[len + strspn(str + len, " \t\r\n\f\b")] != 0)
+      return NULL;
   }
   if (len > SAM3A_ARGUMENT_MAX || (isname && len == 0))
     return NULL;
   quoted = (isname && len > 2 && str[0] == '"' && str[len - 1] == '"');
   for (size_t f = quoted; f < len - quoted; ++f) {
-    if (strchr((isname ? " \t\n\b\f\"" : "\n"), str[f]) != NULL ||
+    if ((isname && strchr(" \t\n\b\f\"", str[f]) != NULL) ||
         (quoted && ((unsigned char)str[f] < 32 || str[f] == 127)))
       return NULL;
   }

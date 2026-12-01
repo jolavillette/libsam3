@@ -905,17 +905,12 @@ static int sam3TokenLength(const char *s) {
   return (slashes % 2 ? -1 : (int)len);
 }
 
-// a list of options ("key=value key=value") only has to stay on its line; the
-// end of line that it ends with (a line read from a file) is not sent
+// a list of options ("key=value key=value") only has to stay on its line: it is
+// sent up to its first line feed, after which only blanks are accepted
 static int sam3OptionsLength(const char *s) {
-  size_t len = strlen(s);
+  size_t len = strcspn(s, "\n");
   //
-  while (len > 0 && s[len - 1] == '\n') {
-    --len;
-    if (len > 0 && s[len - 1] == '\r')
-      --len;
-  }
-  if (len > SAM3_ARGUMENT_MAX || memchr(s, '\n', len) != NULL)
+  if (len > SAM3_ARGUMENT_MAX || s[len + strspn(s + len, " \t\r\n\f\b")] != 0)
     return -1;
   return (int)len;
 }
