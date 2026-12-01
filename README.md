@@ -27,8 +27,16 @@ export CFLAGS='-Wall -O2 '
 export LDFLAGS='-lmingw32 -lws2_32 -lwsock32 -mwindows'
 ```
 
-and run `make build`. Only libsam3 is available for Windows, libsam3a will be
-made available at a later date.
+and run `make build`. Both libsam3 and libsam3a are available for Windows.
+Neither calls `WSAStartup()`: the application does. With libsam3a, only
+`sam3aAddSessionToFDSEx()` / `sam3aProcessSessionIOEx()` report a refused
+connection there, and the programs in `examples/sam3a` are written for POSIX
+(they include `<sys/select.h>` and use the older pair of functions).
+A Windows `fd_set` holds `FD_SETSIZE` sockets (64 by default) and silently
+ignores the others: build the library and the application with the same
+value, large enough for the session and all its connections. `select()` fails
+at once with `WSAEINVAL` when the three sets are empty, which happens when
+`sam3aAddSessionToFDS()` returns -1: sleep instead of calling it.
 `
 
 ## Linker(Windows)
