@@ -117,26 +117,45 @@ static int isValidKey(const char *key, size_t minlen, size_t maxlen) {
   return 1;
 }
 
-// a string of the caller that goes into a command line, without the blanks at
-// its end (a line feed left by fgets()); NULL when it must not be sent: a name
-// holds no other blank, no control character and no double quote, a list of
-// options no control character. to be freed by the caller
+// a string of the caller that goes into a command line, as it is sent; NULL when
+// it must not be sent. to be freed by the caller.
+// a name is one word, the whole of it between double quotes or not: what ends a
+// word for one bridge or another (or another quote) would add parameters, a
+// line feed would start a command; the blanks at
+// its end (a line feed left by fgets()) are left out, those of ASCII: isspace()
+// follows the locale and would cut UTF-8.
+// a list of options only has to stay on its line; the end of line that it ends
+// with (a line read from a file) is left out
+#define SAM3A_ARGUMENT_MAX (1024 * 1024)
+
 static char *sam3aDupArgument(const char *str, int isname) {
-  size_t len = strlen(str);
+  size_t len = strlen(str), slashes = 0;
+  int quoted;
   char *res;
   //
-  // the blanks of ASCII: isspace() follows the locale and would cut UTF-8
-  while (len > 0 && (str[len - 1] == ' ' ||
-                     (str[len - 1] >= '\t' && str[len - 1] <= '\r')))
-    --len;
-  for (size_t f = 0; f < len; ++f) {
-    unsigned char c = (unsigned char)str[f];
-    //
-    if (c == 127 || (c < 32 && (isname || c != '\t')) ||
-        (isname && (c == ' ' || c == '"')))
+  if (isname) {
+    while (len > 0 && (str[len - 1] == ' ' ||
+                       (str[len - 1] >= '\t' && str[len - 1] <= '\r')))
+      --len;
+  } else {
+    while (len > 0 && str[len - 1] == '\n') {
+      --len;
+      if (len > 0 && str[len - 1] == '\r')
+        --len;
+    }
+  }
+  if (len > SAM3A_ARGUMENT_MAX || (isname && len == 0))
+    return NULL;
+  quoted = (isname && len > 2 && str[0] == '"' && str[len - 1] == '"');
+  for (size_t f = quoted; f < len - quoted; ++f) {
+    if (strchr((isname ? " \t\n\b\f\"" : "\n"), str[f]) != NULL ||
+        (quoted && ((unsigned char)str[f] < 32 || str[f] == 127)))
       return NULL;
   }
-  if (isname && len == 0)
+  // a backslash at the end would take what follows it on the line
+  for (size_t f = len - quoted; isname && f > 0 && str[f - 1] == '\\'; --f)
+    ++slashes;
+  if (slashes % 2)
     return NULL;
   if ((res = malloc(len + 1)) == NULL)
     return NULL;
