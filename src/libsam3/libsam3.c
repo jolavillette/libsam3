@@ -341,6 +341,8 @@ int sam3tcpReceiveStr(int fd, char *dest, size_t maxSize) {
       if (rd < 0)
         return -1; // error or connection closed; alas
     }
+    if (rd <= 0)
+      return -1; // closed, by the peer or by another thread
     // check for EOL in the bytes received: a NUL byte must not hide it
     if ((e = memchr(d, '\n', rd)) != NULL) {
       rd = e - d + 1; // bytes to receive
