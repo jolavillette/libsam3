@@ -213,6 +213,14 @@ static int sam3aConnect(uint32_t ip, int port, int *complete) {
   }
 #endif
 #endif
+#ifndef _WIN32
+  // the application watches the sockets with select(): a descriptor that
+  // does not fit an fd_set cannot be used, and FD_SET would write outside it
+  if (fd >= FD_SETSIZE) {
+    close(fd);
+    return -1;
+  }
+#endif
   //
   setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (const char*)&val, sizeof(val));
   //
@@ -1582,11 +1590,27 @@ static void aioConConnectHandshacked(Sam3AConnection *conn) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// is there room in an fd_set for one more connection of this session?
+// a Windows fd_set holds FD_SETSIZE sockets and ignores the others; elsewhere
+// the limit is on the descriptor value and sam3aConnect() checks it
+static int sam3aHasRoomInFdSet(const Sam3ASession *ses) {
+#ifdef _WIN32
+  unsigned int n = 1; // the session socket
+  //
+  for (const Sam3AConnection *c = ses->connlist; c != NULL; c = c->next)
+    ++n;
+  return (n < FD_SETSIZE);
+#else
+  (void)ses;
+  return 1;
+#endif
+}
+
 Sam3AConnection *sam3aStreamConnectEx(Sam3ASession *ses,
                                       const Sam3AConnectionCallbacks *cb,
                                       const char *destkey, int timeoutms) {
   if (sam3aIsActiveSession(ses) && ses->type == SAM3A_SESSION_STREAM &&
-      sam3aIsValidPubKey(destkey)) {
+      sam3aIsValidPubKey(destkey) && sam3aHasRoomInFdSet(ses)) {
     Sam3AConnection *conn = calloc(1, sizeof(Sam3AConnection));
     //
     if (conn == NULL)
@@ -1685,7 +1709,8 @@ static void aioConAcceptHandshacked(Sam3AConnection *conn) {
 Sam3AConnection *sam3aStreamAcceptEx(Sam3ASession *ses,
                                      const Sam3AConnectionCallbacks *cb,
                                      int timeoutms) {
-  if (sam3aIsActiveSession(ses) && ses->type == SAM3A_SESSION_STREAM) {
+  if (sam3aIsActiveSession(ses) && ses->type == SAM3A_SESSION_STREAM &&
+      sam3aHasRoomInFdSet(ses)) {
     Sam3AConnection *conn = calloc(1, sizeof(Sam3AConnection));
     //
     if (conn == NULL)

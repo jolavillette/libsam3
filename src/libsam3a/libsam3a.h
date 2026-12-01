@@ -364,7 +364,11 @@ static inline int sam3aNameLookup(Sam3ASession *ses,
  * append session fd to read and write sets if necessary
  * adds all alive session connections too
  * returns maxfd or -1
- * TODO: should keep fd count so it will not exceed FD_SETSIZE!
+ * the sets cannot overflow: the functions that open a socket fail at once
+ * when it would not fit an fd_set (a descriptor of FD_SETSIZE or more; on
+ * Windows, a session that already fills a set with its connections). the
+ * limit is the FD_SETSIZE the library was built with, and it is counted per
+ * session: sessions that share the same sets share that room
  */
 extern int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
                                 fd_set *wrs);
