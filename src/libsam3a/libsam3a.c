@@ -1753,6 +1753,11 @@ static int sam3aSendPacket(uint32_t ip, int port, const void *buf,
     port = DEFAULT_UDP_PORT;
   if ((fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)) < 0)
     return -1;
+#ifdef __APPLE__
+  // by default a packet of more than 9216 bytes is refused
+  res = 65536;
+  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &res, sizeof(res));
+#endif
   memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
