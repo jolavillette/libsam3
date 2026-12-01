@@ -151,6 +151,44 @@ static int sam3aSocketSetTimeoutReceive (int fd, int timeoutms) {
 }
 */
 
+// last socket error: Winsock does not set errno
+static int sam3aSocketError(void) {
+#ifdef _WIN32
+  return WSAGetLastError();
+#else
+  return errno;
+#endif
+}
+
+// the call was interrupted by a signal, try again
+// never on Windows: WSAEINTR means that the call was cancelled
+static int sam3aIsInterrupted(int err) {
+#ifdef _WIN32
+  (void)err;
+  return 0;
+#else
+  return (err == EINTR);
+#endif
+}
+
+// a non-blocking call has nothing to do right now
+static int sam3aIsWouldBlock(int err) {
+#ifdef _WIN32
+  return (err == WSAEWOULDBLOCK);
+#else
+  return (err == EAGAIN || err == EWOULDBLOCK);
+#endif
+}
+
+// a non-blocking connect() is started
+static int sam3aIsConnectInProgress(int err) {
+#ifdef _WIN32
+  return (err == WSAEWOULDBLOCK);
+#else
+  return (err == EINPROGRESS);
+#endif
+}
+
 static int sam3aBytesAvail(int fd) {
 #ifdef _WIN32
   u_long av = 0;
@@ -225,9 +263,11 @@ static int sam3aConnect(uint32_t ip, int port, int *complete) {
     addr.sin_addr.s_addr = ip;
     //
     if (connect(fd, (struct sockaddr *)&addr, sizeof(struct sockaddr_in)) < 0) {
-      if (errno == EINPROGRESS)
+      int err = sam3aSocketError();
+      //
+      if (sam3aIsConnectInProgress(err))
         break; // the process is started
-      if (errno != EINTR) {
+      if (!sam3aIsInterrupted(err)) {
         close(fd);
         return -1;
       }
@@ -265,9 +305,11 @@ static int sam3aSendBytes(int fd, const void *buf, int bufSize) {
     int wr = send(fd, c, bufSize, MSG_NOSIGNAL);
     //
     if (wr < 0) {
-      if (errno == EINTR)
+      int err = sam3aSocketError();
+      //
+      if (sam3aIsInterrupted(err))
         continue; // interrupted by signal
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (sam3aIsWouldBlock(err)) {
         // bufSize is too big
         if (bufSize == 1)
           break; // can't send anything
@@ -860,19 +902,33 @@ static int aioSender(int fd, Sam3AIO *aio) {
 // dataSize: must be at least (dataUsed+1)
 static int aioLineReader(int fd, Sam3AIO *aio) {
   //
-  for (;;) {
+  for (int first = 1;; first = 0) {
     int av = sam3aBytesAvail(fd), rd;
     //
     if (av < 0)
       return -1;
-    if (av == 0)
+    if (av == 0) {
+      // readable with nothing to read: the peer closed the connection
+      if (first) {
+        char c;
+        //
+        if ((rd = recv(fd, &c, 1, MSG_PEEK)) == 0)
+          return -1;
+        if (rd < 0) {
+          int err = sam3aSocketError();
+          //
+          if (!sam3aIsInterrupted(err) && !sam3aIsWouldBlock(err))
+            return -1;
+        }
+      }
       return 0; // do nothing
+    }
     if (aio->dataPos >= aio->dataUsed - 1)
       return -1; // line too long
     if ((rd = (aio->dataUsed - 1) - aio->dataPos) > av)
       rd = av;
     if ((rd = recv(fd, aio->data + aio->dataPos, rd, MSG_PEEK)) < 0) {
-      if (errno == EINTR)
+      if (sam3aIsInterrupted(sam3aSocketError()))
         continue;
       return -1;
     }
@@ -883,7 +939,7 @@ static int aioLineReader(int fd, Sam3AIO *aio) {
       if (aio->data[f] == '\n') {
         // got it!
         if (recv(fd, aio->data + aio->dataPos, f - aio->dataPos + 1, 0) !=
-            f + 1)
+            f - aio->dataPos + 1)
           return -1;                      // the thing that should not be
         aio->data[f] = 0;                 // convert to asciiz
         aio->dataUsed = aio->dataPos = f; // length
@@ -1436,9 +1492,11 @@ static void aioConnDataReader(Sam3AConnection *conn) {
     rd = recv(conn->fd, buf, av, 0);
     //
     if (rd < 0) {
-      if (errno == EINTR)
+      int err = sam3aSocketError();
+      //
+      if (sam3aIsInterrupted(err))
         continue; // interrupted by signal
-      if (errno == EAGAIN || errno == EWOULDBLOCK)
+      if (sam3aIsWouldBlock(err))
         break; // no more data
       free(buf);
       connError(conn, "IO_ERROR");
@@ -1491,10 +1549,8 @@ static void aioConnDataWriter(Sam3AConnection *conn) {
   //
   if (conn->aio.dataPos >= conn->aio.dataUsed) {
     conn->aio.dataPos = conn->aio.dataUsed = 0;
-    if (conn->cb.cbSent != NULL)
-      conn->cb.cbSent(conn);
+    // shrink the buffer while it is empty: cbSent() may queue new data
     if (conn->aio.dataSize > 8192) {
-      // shrink buffer
       char *nn = realloc(conn->aio.data, 8192);
       //
       if (nn != NULL) {
@@ -1502,6 +1558,8 @@ static void aioConnDataWriter(Sam3AConnection *conn) {
         conn->aio.dataSize = 8192;
       }
     }
+    if (conn->cb.cbSent != NULL)
+      conn->cb.cbSent(conn);
   }
 }
 
@@ -1795,8 +1853,21 @@ int sam3aCloseConnection(Sam3AConnection *conn) {
 ////////////////////////////////////////////////////////////////////////////////
 int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
                          fd_set *wrs) {
+  return sam3aAddSessionToFDSEx(ses, maxfd, rds, wrs, NULL);
+}
+
+int sam3aAddSessionToFDSEx(Sam3ASession *ses, int maxfd, fd_set *rds,
+                           fd_set *wrs, fd_set *exs) {
   if (ses != NULL) {
     if (sam3aIsActiveSession(ses)) {
+      // a connect() in progress: Windows reports its failure in the
+      // exception set only
+      if (exs != NULL && ses->cbAIOProcessorW == aioSesConnected) {
+        if (maxfd < ses->fd)
+          maxfd = ses->fd;
+        FD_SET(ses->fd, exs);
+      }
+      //
       if (rds != NULL && ses->cbAIOProcessorR != NULL) {
         if (maxfd < ses->fd)
           maxfd = ses->fd;
@@ -1811,6 +1882,12 @@ int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
       //
       for (Sam3AConnection *c = ses->connlist; c != NULL; c = c->next) {
         if (sam3aIsActiveConnection(c)) {
+          if (exs != NULL && c->cbAIOProcessorW == aioConnConnected) {
+            if (maxfd < c->fd)
+              maxfd = c->fd;
+            FD_SET(c->fd, exs);
+          }
+          //
           if (rds != NULL && c->cbAIOProcessorR != NULL) {
             if (maxfd < c->fd)
               maxfd = c->fd;
@@ -1818,10 +1895,11 @@ int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
           }
           //
           if (wrs != NULL && c->cbAIOProcessorW != NULL) {
-            if (!c->callDisconnectCB || (c->aio.dataPos < c->aio.dataUsed))
+            if (!c->callDisconnectCB || (c->aio.dataPos < c->aio.dataUsed)) {
               if (maxfd < c->fd)
                 maxfd = c->fd;
-            FD_SET(c->fd, wrs);
+              FD_SET(c->fd, wrs);
+            }
           }
         }
       }
@@ -1833,12 +1911,20 @@ int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
 }
 
 void sam3aProcessSessionIO(Sam3ASession *ses, fd_set *rds, fd_set *wrs) {
+  sam3aProcessSessionIOEx(ses, rds, wrs, NULL);
+}
+
+void sam3aProcessSessionIOEx(Sam3ASession *ses, fd_set *rds, fd_set *wrs,
+                             fd_set *exs) {
   if (sam3aIsActiveSession(ses)) {
     if (ses->fd >= 0 && !ses->cancelled && ses->cbAIOProcessorR != NULL &&
         rds != NULL && FD_ISSET(ses->fd, rds))
       ses->cbAIOProcessorR(ses);
+    // the end of a connect() is processed once, whichever set reports it
     if (ses->fd >= 0 && !ses->cancelled && ses->cbAIOProcessorW != NULL &&
-        wrs != NULL && FD_ISSET(ses->fd, wrs))
+        ((wrs != NULL && FD_ISSET(ses->fd, wrs)) ||
+         (exs != NULL && ses->cbAIOProcessorW == aioSesConnected &&
+          FD_ISSET(ses->fd, exs))))
       ses->cbAIOProcessorW(ses);
     //
     for (Sam3AConnection *c = ses->connlist; c != NULL; c = c->next) {
@@ -1846,7 +1932,9 @@ void sam3aProcessSessionIO(Sam3ASession *ses, fd_set *rds, fd_set *wrs) {
           rds != NULL && FD_ISSET(c->fd, rds))
         c->cbAIOProcessorR(c);
       if (c->fd >= 0 && !c->cancelled && c->cbAIOProcessorW != NULL &&
-          wrs != NULL && FD_ISSET(c->fd, wrs))
+          ((wrs != NULL && FD_ISSET(c->fd, wrs)) ||
+           (exs != NULL && c->cbAIOProcessorW == aioConnConnected &&
+            FD_ISSET(c->fd, exs))))
         c->cbAIOProcessorW(c);
     }
   }
