@@ -761,10 +761,13 @@ static inline void strcpyerr(Sam3Session *ses, const char *errstr) {
 // parameter (a name, a key) must not hold another blank, a control character
 // or a double quote: it would end the value, add parameters, or with a line
 // feed start another command. these functions return the length to send, or -1
+// (the blanks of ASCII: isspace() follows the locale and would cut UTF-8)
+static int sam3IsBlank(char c) { return (c == ' ' || (c >= '\t' && c <= '\r')); }
+
 static int sam3TokenLength(const char *s) {
   int len = (int)strlen(s);
   //
-  while (len > 0 && isspace((unsigned char)s[len - 1]))
+  while (len > 0 && sam3IsBlank(s[len - 1]))
     --len;
   for (int f = 0; f < len; ++f) {
     if ((unsigned char)s[f] <= 32 || s[f] == 127 || s[f] == '"')
@@ -778,7 +781,7 @@ static int sam3TokenLength(const char *s) {
 static int sam3OptionsLength(const char *s) {
   int len = (int)strlen(s);
   //
-  while (len > 0 && isspace((unsigned char)s[len - 1]))
+  while (len > 0 && sam3IsBlank(s[len - 1]))
     --len;
   for (int f = 0; f < len; ++f) {
     if (((unsigned char)s[f] < 32 && s[f] != '\t') || s[f] == 127)
