@@ -1184,12 +1184,61 @@ static int sam3aSesStartHandshake(Sam3ASession *ses,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// the datagrams that come while a RAW or DATAGRAM session is being created are
+// dropped: the application cannot get them yet
+// dataPos: bytes of payload still to come
+static void aioSesDatagramDropper(Sam3ASession *ses) {
+  while (ses->aio.dataPos > 0) {
+    int rd = (ses->aio.dataPos < 8192 ? ses->aio.dataPos : 8192);
+    //
+    if ((rd = recv(ses->fd, ses->aio.data, rd, 0)) <= 0) {
+#ifdef _WIN32
+      if (rd < 0 && WSAGetLastError() == WSAEWOULDBLOCK)
+        return;
+#else
+      if (rd < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+        return;
+#endif
+      sesError(ses, "IO_ERROR");
+      return;
+    }
+    ses->aio.dataPos -= rd;
+  }
+  // now the reply itself
+  ses->aio.dataUsed = 8192;
+  ses->cbAIOProcessorR = aioSesCmdReplyReader;
+}
+
+// returns 0 if this line is not the header of a datagram
+static int aioSesDropDatagram(Sam3ASession *ses, const SAMFieldList *rep) {
+  const char *v;
+  int size = 0;
+  //
+  if (ses->type == SAM3A_SESSION_STREAM ||
+      (!sam3aIsGoodReply(rep, "DATAGRAM", "RECEIVED", NULL, NULL) &&
+       !sam3aIsGoodReply(rep, "RAW", "RECEIVED", NULL, NULL)) ||
+      (v = sam3aFindField(rep, "SIZE")) == NULL || !v[0])
+    return 0;
+  for (; *v; ++v) {
+    if (!isdigit((unsigned char)*v) || (size = size * 10 + (*v - '0')) > 65536)
+      return 0;
+  }
+  ses->aio.dataPos = size;
+  ses->cbAIOProcessorR = aioSesDatagramDropper;
+  aioSesDatagramDropper(ses); // what has already come
+  return 1;
+}
+
 static void aioSesNameMeChecker(Sam3ASession *ses) {
   SAMFieldList *rep = sam3aParseReply(ses->aio.data);
   const char *v = NULL;
   //
   if (rep == NULL) {
     sesError(ses, NULL);
+    return;
+  }
+  if (aioSesDropDatagram(ses, rep)) {
+    sam3aFreeFieldList(rep);
     return;
   }
   if (!sam3aIsGoodReply(rep, "NAMING", "REPLY", "RESULT", "OK") ||
@@ -1218,6 +1267,10 @@ static void aioSesCreateChecker(Sam3ASession *ses) {
   //
   if (rep == NULL) {
     sesError(ses, NULL);
+    return;
+  }
+  if (aioSesDropDatagram(ses, rep)) {
+    sam3aFreeFieldList(rep);
     return;
   }
   if (!sam3aIsGoodReply(rep, "SESSION", "STATUS", "RESULT", "OK") ||
