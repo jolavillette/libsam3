@@ -311,6 +311,9 @@ static int sam3tcpClose(int fd) {
 #ifndef SAM3_CLOSE_WAIT_MS
 #define SAM3_CLOSE_WAIT_MS 2000
 #endif
+#ifndef MSG_DONTWAIT
+#define MSG_DONTWAIT 0
+#endif
 
 static long sam3GracefulClose_Ms(void) {
 #ifdef _WIN32
@@ -327,10 +330,16 @@ static long sam3GracefulClose_Ms(void) {
 static int sam3GracefulClose(int fd) {
   char buf[4096];
   long start = sam3GracefulClose_Ms(), left;
+#ifdef _WIN32
+  u_long nonblock = 1;
+#endif
   //
   // not a connected socket (a descriptor given by mistake): nothing to wait
   if (shutdown(fd, 1) != 0) // SHUT_WR, SD_SEND
     return sam3tcpClose(fd);
+#ifdef _WIN32
+  ioctlsocket(fd, FIONBIO, &nonblock); // as MSG_DONTWAIT
+#endif
   while ((left = SAM3_CLOSE_WAIT_MS - (sam3GracefulClose_Ms() - start)) > 0 &&
          left <= SAM3_CLOSE_WAIT_MS) {
     int rd;
@@ -357,7 +366,8 @@ static int sam3GracefulClose(int fd) {
     if (rd <= 0)
       break; // nothing came in time, or error
 #endif
-    rd = (int)recv(fd, buf, sizeof(buf), 0);
+    // never waits: another thread may have read the bytes meanwhile
+    rd = (int)recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
     if (rd == 0)
       break; // the peer closed: everything was read on both sides
     if (rd < 0) {
