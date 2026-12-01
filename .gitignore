@@ -11,4 +11,7 @@ examples/sam3/streamss
 examples/sam3/streamcs
 examples/sam3/log
 examples/sam3/err
+examples/sam3a/test00
+examples/sam3a/test_sc
+examples/sam3a/test_ss
 

@@ -33,7 +33,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 
-#include "../libsam3a/libsam3a.h"
+#include "../../src/libsam3a/libsam3a.h"
 
 ////////////////////////////////////////////////////////////////////////////////
 static void scbErrorClose(Sam3ASession *ses) {
@@ -146,20 +146,19 @@ int main(int argc, char *argv[]) {
   while (sam3aIsActiveSession(&ses) || sam3aIsActiveSession(&snr) ||
          sam3aIsActiveSession(&skg)) {
     fd_set rds, wrs;
-    int res, maxfd = 0;
+    int res, maxfd = -1;
     struct timeval to;
     // set up file descriptors for select()
     FD_ZERO(&rds);
     FD_ZERO(&wrs);
-    // obtain the maximum fd for select()
-    if (sam3aIsActiveSession(&ses) &&
-        (maxfd = sam3aAddSessionToFDS(&ses, -1, &rds, &wrs)) < 0)
-      break;
-    if (sam3aIsActiveSession(&snr) &&
-        (maxfd = sam3aAddSessionToFDS(&snr, -1, &rds, &wrs)) < 0)
-      break;
-    if (sam3aIsActiveSession(&skg) &&
-        (maxfd = sam3aAddSessionToFDS(&skg, -1, &rds, &wrs)) < 0)
+    // obtain the maximum fd for select(), over the three sessions
+    if (sam3aIsActiveSession(&ses))
+      maxfd = sam3aAddSessionToFDS(&ses, maxfd, &rds, &wrs);
+    if (sam3aIsActiveSession(&snr))
+      maxfd = sam3aAddSessionToFDS(&snr, maxfd, &rds, &wrs);
+    if (sam3aIsActiveSession(&skg))
+      maxfd = sam3aAddSessionToFDS(&skg, maxfd, &rds, &wrs);
+    if (maxfd < 0)
       break;
     // set timeout to 1 second
     sam3ams2timeval(&to, 1000);
