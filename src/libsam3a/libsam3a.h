@@ -202,6 +202,11 @@ extern int sam3aIsActiveConnection(const Sam3AConnection *conn);
 /*
  * note, that return error codes indicates invalid structure, pointer or fd
  * (i.e. immediate errors); all network errors indicated with cbError() callback
+ *
+ * 'timeoutms' of the functions below: time allowed until cbCreated, cbConnected
+ * or cbAccepted, in milliseconds; 0 or less: no limit. when it is over cbError
+ * is called with "TIMEOUT" as error, by the next sam3aAddSessionToFDS() or
+ * sam3aProcessSessionIO(): select() must not wait much longer than that
  */
 
 /*
@@ -269,7 +274,6 @@ sam3aStreamConnect(Sam3ASession *ses, const Sam3AConnectionCallbacks *cb,
  * returns <0 on error, fd on ok
  * you still have to call sam3aCloseSession() on failure
  * sets ses->error on error
- * note that there is no timeouts for now, but you can use sam3atcpSetTimeout*()
  */
 extern Sam3AConnection *sam3aStreamAcceptEx(Sam3ASession *ses,
                                             const Sam3AConnectionCallbacks *cb,

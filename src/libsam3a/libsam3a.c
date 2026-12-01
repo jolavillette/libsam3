@@ -151,6 +151,33 @@ static int sam3aSocketSetTimeoutReceive (int fd, int timeoutms) {
 }
 */
 
+// 'timeoutms' of the sessions and connections holds the time at which the
+// wait ends, on a millisecond clock that wraps around; -1: no limit
+static uint32_t sam3aNowMs(void) {
+#ifdef _WIN32
+  return (uint32_t)GetTickCount();
+#else
+  struct timespec ts;
+  //
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    return 0;
+  return (uint32_t)ts.tv_sec * 1000u + (uint32_t)(ts.tv_nsec / 1000000);
+#endif
+}
+
+static int sam3aDeadline(int timeoutms) {
+  int d;
+  //
+  if (timeoutms <= 0)
+    return -1;
+  d = (int)(sam3aNowMs() + (uint32_t)timeoutms);
+  return (d == -1 ? 0 : d);
+}
+
+static int sam3aIsExpired(int deadline) {
+  return (deadline != -1 && (int32_t)(sam3aNowMs() - (uint32_t)deadline) >= 0);
+}
+
 static int sam3aBytesAvail(int fd) {
 #ifdef _WIN32
   u_long av = 0;
@@ -1111,7 +1138,7 @@ int sam3aCreateSessionEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
     ses->privkey[sizeof(ses->privkey) - 1] = 0;
     if (params != NULL && (ses->params = strdup(params)) == NULL)
       goto error;
-    ses->timeoutms = timeoutms;
+    ses->timeoutms = sam3aDeadline(timeoutms);
     //
     if (!port)
       port = DEFAULT_TCP_PORT;
@@ -1218,7 +1245,7 @@ int sam3aGenerateKeysEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
       hostname = "127.0.0.1";
     if (port < 0 || port > 65535)
       goto error;
-    ses->timeoutms = timeoutms;
+    ses->timeoutms = sam3aDeadline(timeoutms);
     //
     if (!port)
       port = DEFAULT_TCP_PORT;
@@ -1300,7 +1327,7 @@ int sam3aNameLookupEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
       goto error;
     if ((ses->params = strdup(name)) == NULL)
       goto error;
-    ses->timeoutms = timeoutms;
+    ses->timeoutms = sam3aDeadline(timeoutms);
     //
     if (!port)
       port = DEFAULT_TCP_PORT;
@@ -1595,7 +1622,7 @@ Sam3AConnection *sam3aStreamConnectEx(Sam3ASession *ses,
       conn->cb = *cb;
     strncpy(conn->destkey, destkey, sizeof(conn->destkey) - 1);
     conn->destkey[sizeof(conn->destkey) - 1] = 0;
-    conn->timeoutms = timeoutms;
+    conn->timeoutms = sam3aDeadline(timeoutms);
     //
     conn->aio.udata = aioConConnectHandshacked;
     conn->cbAIOProcessorW = aioConnConnected;
@@ -1692,7 +1719,7 @@ Sam3AConnection *sam3aStreamAcceptEx(Sam3ASession *ses,
       return NULL;
     if (cb != NULL)
       conn->cb = *cb;
-    conn->timeoutms = timeoutms;
+    conn->timeoutms = sam3aDeadline(timeoutms);
     //
     conn->aio.udata = aioConAcceptHandshacked;
     conn->cbAIOProcessorW = aioConnConnected;
@@ -1789,9 +1816,31 @@ int sam3aCloseConnection(Sam3AConnection *conn) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// end with cbError what is not established in time
+static void sesCheckTimeouts(Sam3ASession *ses) {
+  Sam3AConnection *c;
+  //
+  if (!ses->callDisconnectCB && sam3aIsExpired(ses->timeoutms)) {
+    sesError(ses, "TIMEOUT");
+    return;
+  }
+  // the callback may change the list: start again after each one
+  do {
+    for (c = ses->connlist; c != NULL; c = c->next) {
+      if (sam3aIsActiveConnection(c) && !c->callDisconnectCB &&
+          sam3aIsExpired(c->timeoutms)) {
+        connError(c, "TIMEOUT");
+        break;
+      }
+    }
+  } while (c != NULL);
+}
+
 int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
                          fd_set *wrs) {
   if (ses != NULL) {
+    if (sam3aIsActiveSession(ses))
+      sesCheckTimeouts(ses);
     if (sam3aIsActiveSession(ses)) {
       if (rds != NULL && ses->cbAIOProcessorR != NULL) {
         if (maxfd < ses->fd)
@@ -1845,5 +1894,7 @@ void sam3aProcessSessionIO(Sam3ASession *ses, fd_set *rds, fd_set *wrs) {
           wrs != NULL && FD_ISSET(c->fd, wrs))
         c->cbAIOProcessorW(c);
     }
+    if (sam3aIsActiveSession(ses))
+      sesCheckTimeouts(ses);
   }
 }
