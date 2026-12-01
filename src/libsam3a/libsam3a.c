@@ -866,6 +866,27 @@ static inline void strcpyerrc(Sam3AConnection *conn, const char *errstr) {
     strncpy(conn->error, errstr, sizeof(conn->error) - 1);
 }
 
+// close a socket of ours for good. the bytes already received and never read
+// are dropped first: closing a socket that holds unread bytes resets the
+// connection, and the peer then loses what it had not read yet. nothing waits
+// here, also when the application has put the socket in blocking mode
+static void sam3aCloseSocket(int fd) {
+  char buf[4096];
+  //
+#ifdef _WIN32
+  u_long nonblock = 1;
+  //
+  ioctlsocket(fd, FIONBIO, &nonblock);
+  for (int f = 0; f < 256 && recv(fd, buf, sizeof(buf), 0) > 0; ++f) {
+  }
+#else
+  for (int f = 0; f < 256 && recv(fd, buf, sizeof(buf), MSG_DONTWAIT) > 0;
+       ++f) {
+  }
+#endif
+  close(fd);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // a callback may close the session or the connection the library is at work
 // on, or give the structure of the session a new session. what is at work is
@@ -1074,7 +1095,9 @@ static void connDisconnect(Sam3AConnection *conn) {
   }
   if (!conn->cancelled && conn->fd >= 0) {
     conn->cancelled = 1;
-    shutdown(conn->fd, SHUT_RDWR);
+    // our side only: the peer still reads what was sent, and shutting the
+    // read side down resets the connection on Windows
+    shutdown(conn->fd, 1); // SHUT_WR, SD_SEND
     if (conn->callDisconnectCB && conn->cb.cbDisconnected != NULL)
       conn->cb.cbDisconnected(conn);
   }
@@ -1090,7 +1113,7 @@ static void sesDisconnect(Sam3ASession *ses) {
   }
   if (!ses->cancelled && ses->fd >= 0) {
     ses->cancelled = 1;
-    shutdown(ses->fd, SHUT_RDWR);
+    shutdown(ses->fd, 1); // SHUT_WR, SD_SEND: see connDisconnect()
     useBegin(&use, ses);
     useFlag(&use, USE_DISCONNECTING);
     for (Sam3AConnection *c = ses->connlist; c != NULL;) {
@@ -1537,6 +1560,10 @@ static void connClose(Sam3AConnection *conn) {
     return;
   }
   useFlag(&use, USE_DESTROYING);
+  if (conn->fd >= 0) {
+    sam3aCloseSocket(conn->fd);
+    conn->fd = -1;
+  }
   if (conn->cb.cbDestroy != NULL)
     conn->cb.cbDestroy(conn);
   if (useEnd(&suse)) // a closed session has no list any more
@@ -1576,15 +1603,19 @@ int sam3aCloseSession(Sam3ASession *ses) {
       ses->cb.cbDisconnected(ses);
     if (!useStill(&use)) { // closed or created again by a callback
       useEnd(&use);
-      return -1;
+      return 0;
     }
     params = ses->params;
     useFlag(&use, USE_DESTROYING);
+    if (ses->fd >= 0) {
+      sam3aCloseSocket(ses->fd);
+      ses->fd = -1;
+    }
     if (ses->cb.cbDestroy != NULL)
       ses->cb.cbDestroy(ses);
     if (!useEnd(&use)) { // created again by cbDestroy
       free(params);
-      return -1;
+      return 0;
     }
     if (ses->params != NULL) {
       free(ses->params);
@@ -1592,7 +1623,8 @@ int sam3aCloseSession(Sam3ASession *ses) {
     }
     useGone(ses);
     memset(ses, 0, sizeof(Sam3ASession));
-    ses->fd = -1; // not active any more
+    ses->fd = -1; // not active any more; closing it again does nothing
+    return 0;
   }
   return -1;
 }
@@ -2274,8 +2306,11 @@ int sam3aCancelConnection(Sam3AConnection *conn) {
 }
 
 int sam3aCloseConnection(Sam3AConnection *conn) {
-  if (conn != NULL && !useIsGone(conn))
-    connClose(conn);
+  if (conn != NULL) {
+    if (!useIsGone(conn))
+      connClose(conn);
+    return 0;
+  }
   return -1;
 }
 
