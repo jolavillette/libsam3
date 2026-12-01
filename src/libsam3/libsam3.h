@@ -63,7 +63,17 @@ extern int libsam3_debug;
 extern int sam3tcpConnect(const char *hostname, int port, uint32_t *ip);
 extern int sam3tcpConnectIP(uint32_t ip, int port);
 
-/* <0: error; 0: ok */
+/*
+ * <0: error; 0: ok
+ * closes without losing what was sent: the write side is ended, then what
+ * the peer still sends is read and dropped until the peer closes its side,
+ * and the socket is closed. the call therefore lasts until the peer closes:
+ * at once with a bridge that closes when we do, and SAM3_CLOSE_WAIT_MS at
+ * most (2000 ms unless the library is built with another value) when the
+ * peer never closes its side or never stops writing.
+ * another thread blocked in a read on this socket is woken at the end of
+ * that wait only, and does not get the bytes dropped meanwhile
+ */
 extern int sam3tcpDisconnect(int fd);
 
 /* <0: error; 0: ok */
@@ -217,6 +227,10 @@ extern int sam3CreateSilentSession(Sam3Session *ses, const char *hostname,
  * close SAM session (and all it's connections)
  * returns <0 on error, 0 on ok
  * 'ses' must be properly initialized
+ * each socket is closed with sam3tcpDisconnect(): the call can last
+ * SAM3_CLOSE_WAIT_MS (2000 ms) per socket still open (the session's, the
+ * forward one, one per connection not closed yet) when the bridge does not
+ * close its side
  */
 extern int sam3CloseSession(Sam3Session *ses);
 
@@ -270,6 +284,8 @@ extern int sam3StreamForward(Sam3Session *ses, const char *hostname, int port);
  * returns <0 on error, 0 on ok
  * 'conn' must be properly initialized
  * 'conn' is invalid after call
+ * the socket is closed with sam3tcpDisconnect(): the call can last
+ * SAM3_CLOSE_WAIT_MS (2000 ms) when the bridge does not close its side
  */
 extern int sam3CloseConnection(Sam3Connection *conn);
 
