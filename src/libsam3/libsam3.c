@@ -1160,7 +1160,8 @@ const char *checkIsSilent(Sam3Session *ses) {
 int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
   if (ses != NULL) {
     SAMFieldList *rep = NULL;
-    int hostlen;
+    size_t hostlen;
+    int quoted;
     //
     if (ses->type != SAM3_SESSION_STREAM) {
       strcpyerr(ses, "INVALID_SESSION_TYPE");
@@ -1180,14 +1181,20 @@ int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
     }
     // blanks at the end (a line feed left by fgets()) are not sent: those of
     // ASCII, isspace() follows the locale and would cut UTF-8
-    hostlen = (int)strlen(hostname);
+    hostlen = strlen(hostname);
     while (hostlen > 0 && (hostname[hostlen - 1] == ' ' ||
                            (hostname[hostlen - 1] >= '\t' &&
                             hostname[hostlen - 1] <= '\r')))
       --hostlen;
+    if (hostlen > 1024 * 1024) { // far longer than any name; must fit an int
+      strcpyerr(ses, "INVALID_HOSTNAME");
+      return -1;
+    }
     // a space, a control character or a quote would end the HOST token and
-    // add others to the command; a backslash would make it take the next ones
-    for (int f = 0; f < hostlen; ++f) {
+    // add others to the command; a backslash would make it take the next ones.
+    // the whole hostname can be between double quotes
+    quoted = (hostlen > 2 && hostname[0] == '"' && hostname[hostlen - 1] == '"');
+    for (size_t f = quoted; f < hostlen - quoted; ++f) {
       if ((unsigned char)hostname[f] <= 32 || hostname[f] == 127 ||
           hostname[f] == '"' || hostname[f] == '\\') {
         strcpyerr(ses, "INVALID_HOSTNAME");
@@ -1201,7 +1208,7 @@ int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
     if (sam3tcpPrintf(ses->fwd_fd,
                       "STREAM FORWARD ID=%s PORT=%d%s%.*s SILENT=%s\n",
                       ses->channel, port, (hostlen > 0 ? " HOST=" : ""),
-                      hostlen, hostname, checkIsSilent(ses)) < 0) {
+                      (int)hostlen, hostname, checkIsSilent(ses)) < 0) {
       strcpyerr(ses, "IO_ERROR_PF");
       goto error;
     }
