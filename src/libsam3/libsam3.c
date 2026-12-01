@@ -1517,9 +1517,10 @@ ssize_t sam3DatagramReceive(Sam3Session *ses, void *buf, size_t bufsize) {
       return -1;
     }
     //
-    // more than any datagram can hold: not a size
-    while (*v && isdigit(*v)) {
-      if ((size = size * 10 + v[0] - '0') > 65536) {
+    // more than the buffer and than any datagram can hold: not a size
+    while (*v && isdigit((unsigned char)*v)) {
+      size = size * 10 + v[0] - '0';
+      if (size > 65536 && (size_t)size > bufsize) {
         strcpyerr(ses, "I2P_ERROR_SIZE");
         sam3FreeFieldList(rep);
         return -1;
