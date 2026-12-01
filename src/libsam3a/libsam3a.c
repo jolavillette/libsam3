@@ -798,13 +798,22 @@ static inline void strcpyerrc(Sam3AConnection *conn, const char *errstr) {
 
 // close a socket of ours for good. the bytes already received and never read
 // are dropped first: closing a socket that holds unread bytes resets the
-// connection, and the peer then loses what it had not read yet. the sockets
-// are non-blocking, nothing waits here
+// connection, and the peer then loses what it had not read yet. nothing waits
+// here, also when the application has put the socket in blocking mode
 static void sam3aCloseSocket(int fd) {
   char buf[4096];
   //
+#ifdef _WIN32
+  u_long nonblock = 1;
+  //
+  ioctlsocket(fd, FIONBIO, &nonblock);
   for (int f = 0; f < 256 && recv(fd, buf, sizeof(buf), 0) > 0; ++f) {
   }
+#else
+  for (int f = 0; f < 256 && recv(fd, buf, sizeof(buf), MSG_DONTWAIT) > 0;
+       ++f) {
+  }
+#endif
   close(fd);
 }
 
