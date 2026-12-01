@@ -343,7 +343,7 @@ int sam3tcpReceiveStr(int fd, char *dest, size_t maxSize) {
     }
     // check for EOL
     d[maxSize - 1] = 0;
-    if ((e = strchr(d, '\n')) != NULL) {
+    if ((e = memchr(d, '\n', rd)) != NULL) {
       rd = e - d + 1; // bytes to receive
       if (sam3tcpReceive(fd, d, rd) < 0)
         return -1;   // alas
