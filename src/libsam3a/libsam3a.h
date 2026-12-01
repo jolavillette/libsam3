@@ -45,12 +45,6 @@ extern "C" {
 #endif
 
 ////////////////////////////////////////////////////////////////////////////////
-/*
- * TODO:
- *   [x] sam3aClose*() in callbacks: done when the library call returns
- */
-
-////////////////////////////////////////////////////////////////////////////////
 extern int libsam3a_debug;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -136,11 +130,6 @@ struct Sam3ASession {
 
   Sam3ASessionCallbacks cb;
   void *udata;
-
-  /** internal, added at the end of the structure (two fields): the library
-   *  is at work on this session; close asked meanwhile */
-  int ioDepth;
-  int closeDeferred;
 };
 
 /** connection callbacks for data sockets */
@@ -188,10 +177,6 @@ struct Sam3AConnection {
   Sam3AConnectionCallbacks cb;
   /** user data */
   void *udata;
-
-  /** internal, added at the end of the structure (one field): close asked
-   *  while the library was at work on the session */
-  int closeDeferred;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -245,12 +230,11 @@ extern int sam3aIsHaveActiveConnections(const Sam3ASession *ses);
  * close SAM session (and all it's connections)
  * returns <0 on error, 0 on ok
  * 'ses' must be properly initialized
- * can be called from a callback of the session or of its connections: the
- * session is cancelled at once, and destroyed (cbDestroy, structure cleared)
- * when the library call that ran the callback returns, so cbDestroy comes
- * later than the call. until then the structure must stay allocated, and a
- * create function given the same structure fails (-1): create the session
- * again once the library call has returned
+ * can be called from any callback, of this session or not: cbDestroy is called
+ * before it returns, and the library uses neither 'ses' nor its connections
+ * when the callback returns. a new session can be created in the structure, or
+ * the structure freed, right after the call (not from cbDestroy: the library
+ * clears the structure when cbDestroy returns, unless it holds a new session)
  */
 extern int sam3aCloseSession(Sam3ASession *ses);
 
@@ -300,9 +284,9 @@ sam3aStreamAccept(Sam3ASession *ses, const Sam3AConnectionCallbacks *cb) {
  * returns <0 on error, 0 on ok
  * 'conn' must be properly initialized
  * 'conn' is invalid after call
- * can be called from a callback of the connection or of its session: the
- * connection is cancelled at once, and destroyed (cbDestroy, memory freed)
- * when the library call that ran the callback returns
+ * can be called from any callback, of this connection or not: cbDestroy is
+ * called before it returns, and the library does not use 'conn' when the
+ * callback returns
  */
 extern int sam3aCloseConnection(Sam3AConnection *conn);
 
