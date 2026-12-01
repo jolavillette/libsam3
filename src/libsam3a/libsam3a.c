@@ -189,18 +189,63 @@ static int sam3aBytesAvail(int fd) {
   return (int)av;
 }
 
+// IPv4 address (network byte order) of a host name or of a dotted address
+// can be called by several threads
+// 0: error
 static uint32_t sam3aResolveHost(const char *hostname) {
-  struct hostent *host;
+  struct hostent *host = NULL;
+  char *addr = NULL, *buf = NULL;
+  uint32_t ip = 0;
   //
   if (hostname == NULL || !hostname[0])
     return 0;
-  if ((host = gethostbyname(hostname)) == NULL || host->h_name == NULL ||
-      !host->h_addr_list[0][0]) {
-    if (libsam3a_debug)
-      fprintf(stderr, "ERROR: can't resolve '%s'\n", hostname);
-    return 0;
+#if defined(_WIN32) || defined(__APPLE__) || defined(__FreeBSD__) ||            \
+    defined(__ANDROID__)
+  // the result of gethostbyname() belongs to the calling thread
+  host = gethostbyname(hostname);
+#elif defined(__linux__)
+  // gethostbyname() has one result for the whole process
+  struct hostent data;
+  size_t size = 1024;
+  //
+  do {
+    char *n = realloc(buf, size *= 2);
+    //
+    if (n == NULL) {
+      free(buf);
+      return 0;
+    }
+    buf = n;
+  } while (gethostbyname_r(hostname, &data, buf, size, &host, &h_errno) ==
+           ERANGE);
+#else
+  // gethostbyname() may have one result for the whole process
+  struct addrinfo hints, *list = NULL;
+  struct sockaddr_in sa;
+  //
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM; // one result for each address
+  if ((sa.sin_addr.s_addr = inet_addr(hostname)) != INADDR_NONE) {
+    addr = (char *)&sa.sin_addr;
+  } else if (getaddrinfo(hostname, NULL, &hints, &list) == 0 && list != NULL) {
+    memcpy(&sa, list->ai_addr, sizeof(sa));
+    freeaddrinfo(list);
+    addr = (char *)&sa.sin_addr;
   }
-  return ((struct in_addr *)host->h_addr_list[0])->s_addr;
+#endif
+  //
+  if (host != NULL && host->h_name != NULL) {
+    // macOS does not align the addresses nor the list
+    memcpy(&addr, (const char *)host->h_addr_list, sizeof(addr));
+  }
+  // 0.x.x.x is not the address of a host
+  if (addr != NULL && addr[0])
+    memcpy(&ip, addr, sizeof(ip));
+  free(buf);
+  if (ip == 0 && libsam3a_debug)
+    fprintf(stderr, "ERROR: can't resolve '%s'\n", hostname);
+  return ip;
 }
 
 static int sam3aConnect(uint32_t ip, int port, int *complete) {
