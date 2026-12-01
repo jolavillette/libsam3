@@ -60,6 +60,7 @@
 #include <netinet/in.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <poll.h>
 #include <sys/types.h>
 #endif
 
@@ -839,6 +840,74 @@ static inline void strcpyerrc(Sam3AConnection *conn, const char *errstr) {
     strncpy(conn->error, errstr, sizeof(conn->error) - 1);
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// close a socket without losing what was sent: closing with unread bytes
+// resets the connection, and the peer then drops what it had not read yet.
+// so: end our side, read and drop what the peer still sends until it closes
+// too, for SAM3_CLOSE_WAIT_MS at most, and only then close
+#ifndef SAM3_CLOSE_WAIT_MS
+#define SAM3_CLOSE_WAIT_MS 2000
+#endif
+
+static long sam3aGracefulClose_Ms(void) {
+#ifdef _WIN32
+  return (long)GetTickCount();
+#else
+  struct timespec ts;
+  //
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    return 0;
+  return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+static int sam3aGracefulClose(int fd) {
+  char buf[4096];
+  long start = sam3aGracefulClose_Ms(), left;
+  //
+  shutdown(fd, 1); // SHUT_WR, SD_SEND
+  while ((left = SAM3_CLOSE_WAIT_MS - (sam3aGracefulClose_Ms() - start)) > 0 &&
+         left <= SAM3_CLOSE_WAIT_MS) {
+    int rd;
+#ifdef _WIN32
+    fd_set rds;
+    struct timeval tv;
+    //
+    FD_ZERO(&rds);
+    FD_SET(fd, &rds);
+    tv.tv_sec = left / 1000;
+    tv.tv_usec = (left % 1000) * 1000;
+    rd = select(0, &rds, NULL, NULL, &tv);
+    if (rd <= 0)
+      break; // nothing came in time, or error
+#else
+    struct pollfd pf;
+    //
+    pf.fd = fd;
+    pf.events = POLLIN;
+    pf.revents = 0;
+    rd = poll(&pf, 1, (int)left);
+    if (rd < 0 && errno == EINTR)
+      continue;
+    if (rd <= 0)
+      break; // nothing came in time, or error
+#endif
+    rd = (int)recv(fd, buf, sizeof(buf), 0);
+    if (rd == 0)
+      break; // the peer closed: everything was read on both sides
+    if (rd < 0) {
+#ifdef _WIN32
+      if (WSAGetLastError() != WSAEWOULDBLOCK)
+        break;
+#else
+      if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
+        break;
+#endif
+    }
+  }
+  return close(fd);
+}
+
 static void connDisconnect(Sam3AConnection *conn) {
   conn->cbAIOProcessorR = conn->cbAIOProcessorW = NULL;
   if (conn->aio.data != NULL) {
@@ -847,7 +916,7 @@ static void connDisconnect(Sam3AConnection *conn) {
   }
   if (!conn->cancelled && conn->fd >= 0) {
     conn->cancelled = 1;
-    shutdown(conn->fd, SHUT_RDWR);
+    shutdown(conn->fd, 1); // our side only: the peer still reads what was sent
     if (conn->callDisconnectCB && conn->cb.cbDisconnected != NULL)
       conn->cb.cbDisconnected(conn);
   }
@@ -861,7 +930,7 @@ static void sesDisconnect(Sam3ASession *ses) {
   }
   if (!ses->cancelled && ses->fd >= 0) {
     ses->cancelled = 1;
-    shutdown(ses->fd, SHUT_RDWR);
+    shutdown(ses->fd, 1); // our side only: the peer still reads what was sent
     for (Sam3AConnection *c = ses->connlist; c != NULL; c = c->next)
       connDisconnect(c);
     if (ses->callDisconnectCB && ses->cb.cbDisconnected != NULL)
@@ -1218,7 +1287,7 @@ int sam3aCloseSession(Sam3ASession *ses) {
     while (ses->connlist != NULL)
       sam3aCloseConnection(ses->connlist);
     if (ses->fd >= 0) {
-      close(ses->fd);
+      sam3aGracefulClose(ses->fd);
       ses->fd = -1; // not a descriptor of ours any more
     }
     if (ses->cb.cbDestroy != NULL)
@@ -1834,7 +1903,7 @@ int sam3aCloseConnection(Sam3AConnection *conn) {
   if (conn != NULL) {
     sam3aCancelConnection(conn);
     if (conn->fd >= 0) {
-      close(conn->fd);
+      sam3aGracefulClose(conn->fd);
       conn->fd = -1; // not a descriptor of ours any more
     }
     if (conn->cb.cbDestroy != NULL)
