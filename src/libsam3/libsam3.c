@@ -1241,6 +1241,7 @@ ssize_t sam3DatagramReceive(Sam3Session *ses, void *buf, size_t bufsize) {
     SAMFieldList *rep;
     const char *v;
     ssize_t size = 0;
+    size_t max = bufsize;
     //
     if (ses->type == SAM3_SESSION_STREAM) {
       strcpyerr(ses, "INVALID_SESSION_TYPE");
@@ -1279,13 +1280,20 @@ ssize_t sam3DatagramReceive(Sam3Session *ses, void *buf, size_t bufsize) {
     }
     //
     // more than the buffer and than any datagram can hold: not a size
+    // ('max' is also what can be returned, and 'size' never exceeds it)
+    if (max < 65536)
+      max = 65536;
+    if (max > (size_t)-1 / 2)
+      max = (size_t)-1 / 2;
     while (*v && isdigit((unsigned char)*v)) {
-      size = size * 10 + v[0] - '0';
-      if (size > 65536 && (size_t)size > bufsize) {
+      size_t digit = (size_t)(*v - '0');
+      //
+      if ((size_t)size > (max - digit) / 10) {
         strcpyerr(ses, "I2P_ERROR_SIZE");
         sam3FreeFieldList(rep);
         return -1;
       }
+      size = (ssize_t)((size_t)size * 10 + digit);
       ++v;
     }
     //
