@@ -822,7 +822,8 @@ static void sesDisconnect(Sam3ASession *ses) {
     for (Sam3AConnection *c = ses->connlist; c != NULL; c = c->next) {
       // a connection that is not established yet gets no cbDisconnected:
       // tell it through cbError, or its owner waits for ever
-      if (!c->cancelled && c->fd >= 0 && !c->callDisconnectCB) {
+      // (not one whose own cbError is what ends the session)
+      if (!c->cancelled && c->fd >= 0 && !c->callDisconnectCB && !c->error[0]) {
         strcpyerrc(c, "SESSION_CLOSED");
         if (c->cb.cbError != NULL)
           c->cb.cbError(c);
