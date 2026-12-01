@@ -117,6 +117,32 @@ static int isValidKey(const char *key, size_t minlen, size_t maxlen) {
   return 1;
 }
 
+// a string of the caller that goes into a command line, without the blanks at
+// its end (a line feed left by fgets()); NULL when it must not be sent: a name
+// holds no other blank, no control character and no double quote, a list of
+// options no control character. to be freed by the caller
+static char *sam3aDupArgument(const char *str, int isname) {
+  size_t len = strlen(str);
+  char *res;
+  //
+  while (len > 0 && isspace((unsigned char)str[len - 1]))
+    --len;
+  for (size_t f = 0; f < len; ++f) {
+    unsigned char c = (unsigned char)str[f];
+    //
+    if (c == 127 || (c < 32 && (isname || c != '\t')) ||
+        (isname && (c == ' ' || c == '"')))
+      return NULL;
+  }
+  if (isname && len == 0)
+    return NULL;
+  if ((res = malloc(len + 1)) == NULL)
+    return NULL;
+  memcpy(res, str, len);
+  res[len] = 0;
+  return res;
+}
+
 int sam3aIsValidPubKey(const char *key) {
   return isValidKey(key, SAM3A_PUBKEY_SIZE, SAM3A_PUBKEY_SIZE + SAM3A_CERT_SIZE);
 }
@@ -1116,7 +1142,7 @@ int sam3aCreateSessionEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
       privkey = "TRANSIENT";
     strncpy(ses->privkey, privkey, sizeof(ses->privkey) - 1);
     ses->privkey[sizeof(ses->privkey) - 1] = 0;
-    if (params != NULL && (ses->params = strdup(params)) == NULL)
+    if (params != NULL && (ses->params = sam3aDupArgument(params, 0)) == NULL)
       goto error;
     ses->timeoutms = timeoutms;
     //
@@ -1308,7 +1334,7 @@ int sam3aNameLookupEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
       hostname = "127.0.0.1";
     if (port < 0 || port > 65535)
       goto error;
-    if ((ses->params = strdup(name)) == NULL)
+    if ((ses->params = sam3aDupArgument(name, 1)) == NULL)
       goto error;
     ses->timeoutms = timeoutms;
     //
