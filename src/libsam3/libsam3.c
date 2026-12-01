@@ -357,6 +357,18 @@ int sam3tcpReceiveStr(int fd, char *dest, size_t maxSize) {
       d += rd;
     }
   }
+  // the buffer is full. the line still fits when the next byte is its line
+  // feed: take it, or it would be read as an empty line by the next call
+  for (;;) {
+    char c;
+    int rd = recv(fd, &c, 1, MSG_PEEK);
+    //
+    if (rd < 0 && errno == EINTR)
+      continue; // interrupted by signal
+    if (rd == 1 && c == '\n' && sam3tcpReceive(fd, &c, 1) == 1)
+      return 0;
+    break;
+  }
   // alas, the string is too big
   return -1;
 }
