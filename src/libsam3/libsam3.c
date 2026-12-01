@@ -1271,8 +1271,8 @@ ssize_t sam3DatagramReceive(Sam3Session *ses, void *buf, size_t bufsize) {
       strncpy(ses->destkey, v, sizeof(ses->destkey) - 1);
       ses->destkey[sizeof(ses->destkey) - 1] = 0;
     }
-    v = sam3FindField(rep, "SIZE"); // we have this field -- for sure
-    if (!v[0] || !isdigit(*v)) {
+    v = sam3FindField(rep, "SIZE");
+    if (v == NULL || !isdigit((unsigned char)*v)) {
       strcpyerr(ses, "I2P_ERROR_SIZE");
       sam3FreeFieldList(rep);
       return -1;
