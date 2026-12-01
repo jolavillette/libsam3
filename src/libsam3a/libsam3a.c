@@ -1929,6 +1929,10 @@ void sam3aProcessSessionIOEx(Sam3ASession *ses, fd_set *rds, fd_set *wrs,
         c->cbAIOProcessorR(c);
       if (c->fd >= 0 && !c->cancelled && c->cbAIOProcessorW != NULL &&
           ((wrs != NULL && FD_ISSET(c->fd, wrs)) ||
+           // data queued during this pass (a reply sent from cbRead): try to
+           // write it now, an idle stream is not in the write set
+           (c->cbAIOProcessorW == aioConnDataWriter &&
+            c->aio.dataPos < c->aio.dataUsed) ||
            (exs != NULL && c->cbAIOProcessorW == aioConnConnected &&
             FD_ISSET(c->fd, exs))))
         c->cbAIOProcessorW(c);
