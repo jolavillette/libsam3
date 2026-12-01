@@ -216,6 +216,34 @@ static int sam3aIsConnectInProgress(int err) {
 #endif
 }
 
+// 'timeoutms' of the sessions and connections holds the time at which the
+// wait ends, on a millisecond clock that wraps around; 0, as in a cleared
+// structure: no limit
+static uint32_t sam3aNowMs(void) {
+#ifdef _WIN32
+  return (uint32_t)GetTickCount();
+#else
+  struct timespec ts;
+  //
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    return 0;
+  return (uint32_t)ts.tv_sec * 1000u + (uint32_t)(ts.tv_nsec / 1000000);
+#endif
+}
+
+static int sam3aDeadline(int timeoutms) {
+  uint32_t d;
+  //
+  if (timeoutms <= 0)
+    return 0;
+  d = sam3aNowMs() + (uint32_t)timeoutms;
+  return (d != 0 ? (int)d : 1);
+}
+
+static int sam3aIsExpired(int deadline, uint32_t now) {
+  return (deadline != 0 && (int32_t)(now - (uint32_t)deadline) >= 0);
+}
+
 static int sam3aBytesAvail(int fd) {
 #ifdef _WIN32
   u_long av = 0;
@@ -1266,7 +1294,7 @@ int sam3aCreateSessionEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
     ses->privkey[sizeof(ses->privkey) - 1] = 0;
     if (params != NULL && (ses->params = sam3aDupArgument(params, 0)) == NULL)
       goto error;
-    ses->timeoutms = timeoutms;
+    ses->timeoutms = sam3aDeadline(timeoutms);
     //
     if (!port)
       port = DEFAULT_TCP_PORT;
@@ -1379,7 +1407,7 @@ int sam3aGenerateKeysEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
       hostname = "127.0.0.1";
     if (port < 0 || port > 65535)
       goto error;
-    ses->timeoutms = timeoutms;
+    ses->timeoutms = sam3aDeadline(timeoutms);
     //
     if (!port)
       port = DEFAULT_TCP_PORT;
@@ -1464,7 +1492,7 @@ int sam3aNameLookupEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
       goto error;
     if ((ses->params = sam3aDupArgument(name, 1)) == NULL)
       goto error;
-    ses->timeoutms = timeoutms;
+    ses->timeoutms = sam3aDeadline(timeoutms);
     //
     if (!port)
       port = DEFAULT_TCP_PORT;
@@ -1751,7 +1779,7 @@ Sam3AConnection *sam3aStreamConnectEx(Sam3ASession *ses,
       conn->cb = *cb;
     strncpy(conn->destkey, destkey, sizeof(conn->destkey) - 1);
     conn->destkey[sizeof(conn->destkey) - 1] = 0;
-    conn->timeoutms = timeoutms;
+    conn->timeoutms = sam3aDeadline(timeoutms);
     //
     conn->aio.udata = aioConConnectHandshacked;
     conn->cbAIOProcessorW = aioConnConnected;
@@ -1825,6 +1853,7 @@ static void aioConnAcceptChecker(Sam3AConnection *conn) {
     conn->cbAIOProcessorR = aioConnCmdReplyReader;
     conn->cbAIOProcessorW = NULL;
     conn->aio.cbReplyCheckConn = aioConnAcceptCheckerA;
+    conn->timeoutms = 0; // a peer may come at any time
   }
 }
 
@@ -1848,7 +1877,7 @@ Sam3AConnection *sam3aStreamAcceptEx(Sam3ASession *ses,
       return NULL;
     if (cb != NULL)
       conn->cb = *cb;
-    conn->timeoutms = timeoutms;
+    conn->timeoutms = sam3aDeadline(timeoutms);
     //
     conn->aio.udata = aioConAcceptHandshacked;
     conn->cbAIOProcessorW = aioConnConnected;
@@ -1974,6 +2003,28 @@ int sam3aCloseConnection(Sam3AConnection *conn) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// end with cbError what is not established in time
+static void sesCheckTimeouts(Sam3ASession *ses) {
+  // read once: what a callback starts here is not over yet
+  uint32_t now = sam3aNowMs();
+  Sam3AConnection *c;
+  //
+  if (!ses->callDisconnectCB && sam3aIsExpired(ses->timeoutms, now)) {
+    sesError(ses, "TIMEOUT");
+    return;
+  }
+  // the callback may change the list: start again after each one
+  do {
+    for (c = ses->connlist; c != NULL; c = c->next) {
+      if (sam3aIsActiveConnection(c) && !c->callDisconnectCB &&
+          sam3aIsExpired(c->timeoutms, now)) {
+        connError(c, "TIMEOUT");
+        break;
+      }
+    }
+  } while (c != NULL);
+}
+
 // 'checked': the sets are real fd_sets, what does not fit in them is told.
 // the older functions do not check, an application can give them larger
 // bitmaps than an fd_set. on Windows a set holds FD_SETSIZE sockets and FD_SET
@@ -2042,6 +2093,8 @@ static int addSessionToSets(Sam3ASession *ses, int maxfd, fd_set *rds,
   //
   if (ses == NULL)
     return -1;
+  if (sam3aIsActiveSession(ses))
+    sesCheckTimeouts(ses);
   if (!sam3aIsActiveSession(ses))
     return maxfd;
 #ifndef _WIN32
@@ -2149,6 +2202,8 @@ static void processSession(Sam3ASession *ses, fd_set *rds, fd_set *wrs,
             sam3aIsInSet(c->fd, exs, checked))))
         c->cbAIOProcessorW(c);
     }
+    if (sam3aIsActiveSession(ses))
+      sesCheckTimeouts(ses);
   }
 }
 
