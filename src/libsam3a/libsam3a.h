@@ -236,6 +236,10 @@ extern int sam3aIsHaveActiveConnections(const Sam3ASession *ses);
  * close SAM session (and all it's connections)
  * returns <0 on error, 0 on ok
  * 'ses' must be properly initialized
+ * the sockets are closed and ses->fd is -1 in cbDestroy and after the call;
+ * closing a closed session again does nothing. 'ses' must have gone through
+ * one of the create functions: in a structure that was only cleared, fd 0
+ * is taken for its socket
  */
 extern int sam3aCloseSession(Sam3ASession *ses);
 
@@ -285,6 +289,7 @@ sam3aStreamAccept(Sam3ASession *ses, const Sam3AConnectionCallbacks *cb) {
  * returns <0 on error, 0 on ok
  * 'conn' must be properly initialized
  * 'conn' is invalid after call
+ * the socket is closed: conn->fd is -1 in cbDestroy
  */
 extern int sam3aCloseConnection(Sam3AConnection *conn);
 
