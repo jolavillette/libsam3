@@ -367,8 +367,9 @@ int sam3tcpReceiveStr(int fd, char *dest, size_t maxSize) {
     if (rd < 0 && errno == EINTR)
       continue; // interrupted by signal (Winsock does not set errno)
 #endif
+    // (a line with a NUL byte in it is not a SAM line)
     if (rd == 1 && c == '\n' && sam3tcpReceive(fd, &c, 1) == 1)
-      return 0;
+      return (memchr(dest, 0, d - dest) != NULL ? -1 : 0);
     break;
   }
   // alas, the string is too big
