@@ -253,6 +253,11 @@ static int sam3aConnect(uint32_t ip, int port, int *complete) {
 #endif
   //
   setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (const char*)&val, sizeof(val));
+#ifdef SO_NOSIGPIPE
+  // no MSG_NOSIGNAL here (macOS, BSD): without this a send() to a closed
+  // connection kills the process with SIGPIPE
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, (const char*)&val, sizeof(val));
+#endif
   //
   for (;;) {
     struct sockaddr_in addr;
