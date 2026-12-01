@@ -736,7 +736,8 @@ static uint32_t genSeed(void) {
   res = hashint((uint32_t)GetCurrentProcessId()) ^
         hashint((uint32_t)GetTickCount());
 #endif
-  res += __sync_fetch_and_add(&seed, 1);
+  // not the seeds of libsam3, which an application can use as well
+  res += 0x5a3a0000u + __sync_fetch_and_add(&seed, 1);
   //
   return hashint(res);
 }
