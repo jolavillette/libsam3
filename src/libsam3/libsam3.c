@@ -55,6 +55,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <poll.h>
 #include <sys/types.h>
 #include <sys/ioctl.h>
 #endif
@@ -210,12 +211,78 @@ int sam3tcpConnect(const char *hostname, int port, uint32_t *ip) {
   return sam3tcpConnectIP(((struct in_addr *)host->h_addr)->s_addr, port);
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// close a socket without losing what was sent: closing with unread bytes
+// resets the connection, and the peer then drops what it had not read yet.
+// so: end our side, read and drop what the peer still sends until it closes
+// too, for SAM3_CLOSE_WAIT_MS at most, and only then close
+#ifndef SAM3_CLOSE_WAIT_MS
+#define SAM3_CLOSE_WAIT_MS 2000
+#endif
+
+static long sam3GracefulClose_Ms(void) {
+#ifdef _WIN32
+  return (long)GetTickCount();
+#else
+  struct timespec ts;
+  //
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    return 0;
+  return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+static int sam3GracefulClose(int fd) {
+  char buf[4096];
+  long start = sam3GracefulClose_Ms(), left;
+  //
+  shutdown(fd, 1); // SHUT_WR, SD_SEND
+  while ((left = SAM3_CLOSE_WAIT_MS - (sam3GracefulClose_Ms() - start)) > 0 &&
+         left <= SAM3_CLOSE_WAIT_MS) {
+    int rd;
+#ifdef _WIN32
+    fd_set rds;
+    struct timeval tv;
+    //
+    FD_ZERO(&rds);
+    FD_SET(fd, &rds);
+    tv.tv_sec = left / 1000;
+    tv.tv_usec = (left % 1000) * 1000;
+    rd = select(0, &rds, NULL, NULL, &tv);
+    if (rd <= 0)
+      break; // nothing came in time, or error
+#else
+    struct pollfd pf;
+    //
+    pf.fd = fd;
+    pf.events = POLLIN;
+    pf.revents = 0;
+    rd = poll(&pf, 1, (int)left);
+    if (rd < 0 && errno == EINTR)
+      continue;
+    if (rd <= 0)
+      break; // nothing came in time, or error
+#endif
+    rd = (int)recv(fd, buf, sizeof(buf), 0);
+    if (rd == 0)
+      break; // the peer closed: everything was read on both sides
+    if (rd < 0) {
+#ifdef _WIN32
+      if (WSAGetLastError() != WSAEWOULDBLOCK)
+        break;
+#else
+      if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
+        break;
+#endif
+    }
+  }
+  return close(fd);
+}
+
 // <0: error; 0: ok
 int sam3tcpDisconnect(int fd) {
-  if (fd >= 0) {
-    shutdown(fd, SHUT_RDWR);
-    return close(fd);
-  }
+  if (fd >= 0)
+    return sam3GracefulClose(fd);
   //
   return -1;
 }
