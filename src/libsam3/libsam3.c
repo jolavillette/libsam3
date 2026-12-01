@@ -533,7 +533,7 @@ SAMFieldList *sam3ParseReply(const char *rep) {
       fprintf(stderr, "<%s>\n", p);
     //
     if ((c = malloc(sizeof(SAMFieldList))) == NULL)
-      return NULL;
+      goto error; // free what was built so far
     c->next = NULL;
     c->name = c->value = NULL;
     last->next = c;
