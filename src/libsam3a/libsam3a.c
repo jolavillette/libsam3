@@ -864,11 +864,43 @@ static void sesDestroy(Sam3ASession *ses) {
     ses->params = NULL;
   }
   memset(ses, 0, sizeof(Sam3ASession));
+  ses->fd = -1; // not an active session: fd 0 is not ours
 }
 
-static void sesEnter(Sam3ASession *ses) { ++ses->ioDepth; }
+// the sessions the library is at work on in this thread, innermost first.
+// kept outside the structures: a create function must be able to tell that
+// the structure it is given is one of them without reading it
+typedef struct Sam3AFrame {
+  const Sam3ASession *ses;
+  struct Sam3AFrame *up;
+} Sam3AFrame;
 
-static void sesLeave(Sam3ASession *ses) {
+static __thread Sam3AFrame *sam3aFrames = NULL;
+
+static int sesIsBusy(const Sam3ASession *ses) {
+  for (const Sam3AFrame *f = sam3aFrames; f != NULL; f = f->up) {
+    if (f->ses == ses)
+      return 1;
+  }
+  return 0;
+}
+
+static void sesEnter(Sam3ASession *ses, Sam3AFrame *fr) {
+  fr->ses = ses;
+  fr->up = sam3aFrames;
+  sam3aFrames = fr;
+  ++ses->ioDepth;
+}
+
+static void sesLeaveWork(Sam3ASession *ses);
+
+// frames are left in the order they were entered, innermost first
+static void sesLeave(Sam3ASession *ses, Sam3AFrame *fr) {
+  sesLeaveWork(ses);
+  sam3aFrames = fr->up;
+}
+
+static void sesLeaveWork(Sam3ASession *ses) {
   if (--ses->ioDepth > 0)
     return;
   // a cbDestroy may close something else: still deferred, and taken below
@@ -1153,6 +1185,10 @@ int sam3aCreateSessionEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
                          const char *hostname, int port, const char *privkey,
                          Sam3ASessionType type, const char *params,
                          int timeoutms) {
+  // a structure the library is at work on (the call comes from one of its
+  // callbacks) cannot be given a new session yet
+  if (ses != NULL && sesIsBusy(ses))
+    return -1;
   if (ses != NULL) {
     // int complete = 0;
     //
@@ -1212,9 +1248,11 @@ int sam3aCreateSessionEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
 ////////////////////////////////////////////////////////////////////////////////
 int sam3aCancelSession(Sam3ASession *ses) {
   if (ses != NULL) {
-    sesEnter(ses);
+    Sam3AFrame fr;
+    //
+    sesEnter(ses, &fr);
     sesDisconnect(ses);
-    sesLeave(ses);
+    sesLeave(ses, &fr);
     return 0;
   }
   return -1;
@@ -1222,10 +1260,12 @@ int sam3aCancelSession(Sam3ASession *ses) {
 
 int sam3aCloseSession(Sam3ASession *ses) {
   if (ses != NULL && !ses->closeDeferred) {
+    Sam3AFrame fr;
+    //
     ses->closeDeferred = 1;
-    sesEnter(ses);
+    sesEnter(ses, &fr);
     sesDisconnect(ses);
-    sesLeave(ses); // destroys the session, unless a callback is running
+    sesLeave(ses, &fr); // destroys the session, unless a callback is running
   }
   return -1;
 }
@@ -1268,6 +1308,10 @@ static void aioSesKeyGenHandshacked(Sam3ASession *ses) {
 
 int sam3aGenerateKeysEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
                         const char *hostname, int port, int timeoutms) {
+  // a structure the library is at work on (the call comes from one of its
+  // callbacks) cannot be given a new session yet
+  if (ses != NULL && sesIsBusy(ses))
+    return -1;
   if (ses != NULL) {
     memset(ses, 0, sizeof(Sam3ASession));
     ses->fd = -1;
@@ -1344,6 +1388,10 @@ static void aioSesNameResHandshacked(Sam3ASession *ses) {
 int sam3aNameLookupEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
                       const char *hostname, int port, const char *name,
                       int timeoutms) {
+  // a structure the library is at work on (the call comes from one of its
+  // callbacks) cannot be given a new session yet
+  if (ses != NULL && sesIsBusy(ses))
+    return -1;
   if (ses != NULL) {
     memset(ses, 0, sizeof(Sam3ASession));
     ses->fd = -1;
@@ -1816,10 +1864,11 @@ int sam3aIsHaveActiveConnections(const Sam3ASession *ses) {
 int sam3aCancelConnection(Sam3AConnection *conn) {
   if (conn != NULL) {
     Sam3ASession *ses = conn->ses;
+    Sam3AFrame fr;
     //
-    sesEnter(ses);
+    sesEnter(ses, &fr);
     connDisconnect(conn);
-    sesLeave(ses);
+    sesLeave(ses, &fr);
     return 0;
   }
   return -1;
@@ -1828,11 +1877,12 @@ int sam3aCancelConnection(Sam3AConnection *conn) {
 int sam3aCloseConnection(Sam3AConnection *conn) {
   if (conn != NULL && !conn->closeDeferred) {
     Sam3ASession *ses = conn->ses;
+    Sam3AFrame fr;
     //
     conn->closeDeferred = 1;
-    sesEnter(ses);
+    sesEnter(ses, &fr);
     connDisconnect(conn);
-    sesLeave(ses); // destroys the connection, unless a callback is running
+    sesLeave(ses, &fr); // destroys the connection, unless a callback is running
   }
   return -1;
 }
@@ -1879,7 +1929,9 @@ int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
 
 void sam3aProcessSessionIO(Sam3ASession *ses, fd_set *rds, fd_set *wrs) {
   if (sam3aIsActiveSession(ses)) {
-    sesEnter(ses);
+    Sam3AFrame fr;
+    //
+    sesEnter(ses, &fr);
     if (ses->fd >= 0 && !ses->cancelled && ses->cbAIOProcessorR != NULL &&
         rds != NULL && FD_ISSET(ses->fd, rds))
       ses->cbAIOProcessorR(ses);
@@ -1895,6 +1947,6 @@ void sam3aProcessSessionIO(Sam3ASession *ses, fd_set *rds, fd_set *wrs) {
           wrs != NULL && FD_ISSET(c->fd, wrs))
         c->cbAIOProcessorW(c);
     }
-    sesLeave(ses);
+    sesLeave(ses, &fr);
   }
 }

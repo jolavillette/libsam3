@@ -137,7 +137,8 @@ struct Sam3ASession {
   Sam3ASessionCallbacks cb;
   void *udata;
 
-  /** internal: the library is at work on this session; close asked meanwhile */
+  /** internal, added at the end of the structure (two fields): the library
+   *  is at work on this session; close asked meanwhile */
   int ioDepth;
   int closeDeferred;
 };
@@ -188,7 +189,8 @@ struct Sam3AConnection {
   /** user data */
   void *udata;
 
-  /** internal: close asked while the library was at work on the session */
+  /** internal, added at the end of the structure (one field): close asked
+   *  while the library was at work on the session */
   int closeDeferred;
 };
 
@@ -245,8 +247,10 @@ extern int sam3aIsHaveActiveConnections(const Sam3ASession *ses);
  * 'ses' must be properly initialized
  * can be called from a callback of the session or of its connections: the
  * session is cancelled at once, and destroyed (cbDestroy, structure cleared)
- * when the library call that ran the callback returns; until cbDestroy the
- * structure must stay allocated
+ * when the library call that ran the callback returns, so cbDestroy comes
+ * later than the call. until then the structure must stay allocated, and a
+ * create function given the same structure fails (-1): create the session
+ * again once the library call has returned
  */
 extern int sam3aCloseSession(Sam3ASession *ses);
 
