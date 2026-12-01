@@ -189,6 +189,34 @@ static int sam3aIsConnectInProgress(int err) {
 #endif
 }
 
+// 'timeoutms' of the sessions and connections holds the time at which the
+// wait ends, on a millisecond clock that wraps around; 0, as in a cleared
+// structure: no limit
+static uint32_t sam3aNowMs(void) {
+#ifdef _WIN32
+  return (uint32_t)GetTickCount();
+#else
+  struct timespec ts;
+  //
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    return 0;
+  return (uint32_t)ts.tv_sec * 1000u + (uint32_t)(ts.tv_nsec / 1000000);
+#endif
+}
+
+static int sam3aDeadline(int timeoutms) {
+  uint32_t d;
+  //
+  if (timeoutms <= 0)
+    return 0;
+  d = sam3aNowMs() + (uint32_t)timeoutms;
+  return (d != 0 ? (int)d : 1);
+}
+
+static int sam3aIsExpired(int deadline, uint32_t now) {
+  return (deadline != 0 && (int32_t)(now - (uint32_t)deadline) >= 0);
+}
+
 static int sam3aBytesAvail(int fd) {
 #ifdef _WIN32
   u_long av = 0;
@@ -1388,7 +1416,7 @@ int sam3aCreateSessionEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
     ses->privkey[sizeof(ses->privkey) - 1] = 0;
     if (params != NULL && (ses->params = strdup(params)) == NULL)
       goto error;
-    ses->timeoutms = timeoutms;
+    ses->timeoutms = sam3aDeadline(timeoutms);
     //
     if (!port)
       port = DEFAULT_TCP_PORT;
@@ -1572,7 +1600,7 @@ int sam3aGenerateKeysEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
       hostname = "127.0.0.1";
     if (port < 0 || port > 65535)
       goto error;
-    ses->timeoutms = timeoutms;
+    ses->timeoutms = sam3aDeadline(timeoutms);
     //
     if (!port)
       port = DEFAULT_TCP_PORT;
@@ -1658,7 +1686,7 @@ int sam3aNameLookupEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
       goto error;
     if ((ses->params = strdup(name)) == NULL)
       goto error;
-    ses->timeoutms = timeoutms;
+    ses->timeoutms = sam3aDeadline(timeoutms);
     //
     if (!port)
       port = DEFAULT_TCP_PORT;
@@ -1962,7 +1990,7 @@ Sam3AConnection *sam3aStreamConnectEx(Sam3ASession *ses,
       conn->cb = *cb;
     strncpy(conn->destkey, destkey, sizeof(conn->destkey) - 1);
     conn->destkey[sizeof(conn->destkey) - 1] = 0;
-    conn->timeoutms = timeoutms;
+    conn->timeoutms = sam3aDeadline(timeoutms);
     //
     conn->aio.udata = aioConConnectHandshacked;
     conn->cbAIOProcessorW = aioConnConnected;
@@ -2039,6 +2067,7 @@ static void aioConnAcceptChecker(Sam3AConnection *conn) {
     conn->cbAIOProcessorR = aioConnCmdReplyReader;
     conn->cbAIOProcessorW = NULL;
     conn->aio.cbReplyCheckConn = aioConnAcceptCheckerA;
+    conn->timeoutms = 0; // a peer may come at any time
   }
 }
 
@@ -2062,7 +2091,7 @@ Sam3AConnection *sam3aStreamAcceptEx(Sam3ASession *ses,
       return NULL;
     if (cb != NULL)
       conn->cb = *cb;
-    conn->timeoutms = timeoutms;
+    conn->timeoutms = sam3aDeadline(timeoutms);
     //
     conn->aio.udata = aioConAcceptHandshacked;
     conn->cbAIOProcessorW = aioConnConnected;
@@ -2447,6 +2476,32 @@ static void sesDatagramMode(Sam3ASession *ses) {
   }
 }
 
+// end with cbError what is not established in time
+// returns 0 if the session has been closed, or created again, by a callback
+static int sesCheckTimeouts(Sam3ASession *ses) {
+  // read once: what a callback starts here is not over yet
+  uint32_t now = sam3aNowMs();
+  Sam3AConnection *c;
+  Sam3AUseRef use;
+  //
+  useBegin(&use, ses);
+  if (!ses->callDisconnectCB && sam3aIsExpired(ses->timeoutms, now)) {
+    sesError(ses, "TIMEOUT");
+    return useEnd(&use);
+  }
+  // the callback may change the list: start again after each one
+  do {
+    for (c = ses->connlist; c != NULL; c = c->next) {
+      if (sam3aIsActiveConnection(c) && !c->callDisconnectCB &&
+          sam3aIsExpired(c->timeoutms, now)) {
+        connError(c, "TIMEOUT");
+        break;
+      }
+    }
+  } while (c != NULL && useStill(&use));
+  return useEnd(&use);
+}
+
 int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
                          fd_set *wrs) {
   return sam3aAddSessionToFDSEx(ses, maxfd, rds, wrs, NULL);
@@ -2455,6 +2510,9 @@ int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
 int sam3aAddSessionToFDSEx(Sam3ASession *ses, int maxfd, fd_set *rds,
                            fd_set *wrs, fd_set *exs) {
   if (ses != NULL) {
+    // the callbacks may close the session
+    if (sam3aIsActiveSession(ses) && !sesCheckTimeouts(ses))
+      return maxfd;
     sesDatagramMode(ses);
     if (sam3aIsActiveSession(ses)) {
       // a connect() in progress: Windows reports its failure in the
@@ -2545,6 +2603,8 @@ void sam3aProcessSessionIOEx(Sam3ASession *ses, fd_set *rds, fd_set *wrs,
         c->cbAIOProcessorW(c);
       c = useEndNext(&cuse, c);
     }
+    if (useStill(&use) && sam3aIsActiveSession(ses))
+      sesCheckTimeouts(ses);
     if (useEnd(&use) && sesBridgeGone(ses))
       sesDisconnect(ses);
   }

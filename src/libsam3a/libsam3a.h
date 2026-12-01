@@ -200,6 +200,14 @@ extern int sam3aIsActiveConnection(const Sam3AConnection *conn);
 /*
  * note, that return error codes indicates invalid structure, pointer or fd
  * (i.e. immediate errors); all network errors indicated with cbError() callback
+ *
+ * 'timeoutms' of the functions below: time allowed until cbCreated or
+ * cbConnected, or until the bridge has taken the accept (a peer may then come
+ * at any time), in milliseconds; 0 or less: no limit. when it is over cbError
+ * is called with "TIMEOUT" as error, by the next sam3aAddSessionToFDS() or
+ * sam3aProcessSessionIO(): nothing happens by itself, select() must not wait
+ * much longer than that. a bridge may need more than a minute to create a
+ * session (it builds its tunnels first) or to reach a peer
  */
 
 /*
@@ -273,7 +281,6 @@ sam3aStreamConnect(Sam3ASession *ses, const Sam3AConnectionCallbacks *cb,
  * returns <0 on error, fd on ok
  * you still have to call sam3aCloseSession() on failure
  * sets ses->error on error
- * note that there is no timeouts for now, but you can use sam3atcpSetTimeout*()
  */
 extern Sam3AConnection *sam3aStreamAcceptEx(Sam3ASession *ses,
                                             const Sam3AConnectionCallbacks *cb,
