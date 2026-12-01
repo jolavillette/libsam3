@@ -2355,6 +2355,37 @@ static void sesCheckTimeouts(Sam3ASession *ses) {
   } while (c != NULL);
 }
 
+// has the bridge closed the socket of a created STREAM session?
+// the socket is only looked at: what can be read there answers a command of
+// the application. never waits, whatever the mode of the socket. answers only
+// when no connection is active: each of them ends on its own, after the bytes
+// the bridge wrote on it
+static int sesBridgeGone(const Sam3ASession *ses) {
+  char ch;
+  int rd;
+  //
+  if (!sam3aIsActiveSession(ses) || ses->type != SAM3A_SESSION_STREAM ||
+      !ses->callDisconnectCB || sam3aIsHaveActiveConnections(ses))
+    return 0;
+#ifdef _WIN32
+  {
+    struct timeval tv = {0, 0};
+    fd_set rds;
+    //
+    FD_ZERO(&rds);
+    FD_SET(ses->fd, &rds);
+    if (select(0, &rds, NULL, NULL, &tv) <= 0)
+      return 0;
+  }
+  rd = recv(ses->fd, &ch, 1, MSG_PEEK);
+  return (rd == 0 || (rd < 0 && WSAGetLastError() != WSAEWOULDBLOCK));
+#else
+  rd = recv(ses->fd, &ch, 1, MSG_PEEK | MSG_DONTWAIT);
+  return (rd == 0 || (rd < 0 && errno != EINTR && errno != EAGAIN &&
+                      errno != EWOULDBLOCK));
+#endif
+}
+
 // 'checked': the sets are real fd_sets, what does not fit in them is told.
 // the older functions do not check, an application can give them larger
 // bitmaps than an fd_set. on Windows a set holds FD_SETSIZE sockets and FD_SET
@@ -2420,6 +2451,7 @@ static int addSessionToSets(Sam3ASession *ses, int maxfd, fd_set *rds,
 #else
   int wake, unfit = 0;
 #endif
+  int gone;
   //
   if (ses == NULL)
     return -1;
@@ -2428,7 +2460,12 @@ static int addSessionToSets(Sam3ASession *ses, int maxfd, fd_set *rds,
   if (!sam3aIsActiveSession(ses))
     return maxfd;
   sesDatagramMode(ses);
+  gone = sesBridgeGone(ses);
 #ifndef _WIN32
+  if (checked && ses->fd >= FD_SETSIZE && gone) {
+    sesDisconnect(ses);
+    return maxfd;
+  }
   if (checked && ses->fd >= FD_SETSIZE &&
       (ses->cbAIOProcessorR != NULL || ses->cbAIOProcessorW != NULL)) {
     // no set can tell anything about this session: told at once, nothing of
@@ -2440,7 +2477,8 @@ static int addSessionToSets(Sam3ASession *ses, int maxfd, fd_set *rds,
 #endif
   // the exception set is for a connect() in progress: Windows reports its
   // failure there only
-  sam3aPutInSets(ses->fd, &maxfd, (ses->cbAIOProcessorR != NULL ? rds : NULL),
+  sam3aPutInSets(ses->fd, &maxfd,
+                 (ses->cbAIOProcessorR != NULL || gone ? rds : NULL),
                  (ses->cbAIOProcessorW != NULL ? wrs : NULL),
                  (ses->cbAIOProcessorW == aioSesConnected ? exs : NULL),
                  checked);
@@ -2536,6 +2574,8 @@ static void processSession(Sam3ASession *ses, fd_set *rds, fd_set *wrs,
     }
     if (sam3aIsActiveSession(ses))
       sesCheckTimeouts(ses);
+    if (sesBridgeGone(ses))
+      sesDisconnect(ses);
   }
 }
 

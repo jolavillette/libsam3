@@ -385,6 +385,10 @@ static inline int sam3aNameLookup(Sam3ASession *ses,
  * append session fd to read and write sets if necessary
  * adds all alive session connections too
  * returns maxfd or -1
+ * a created STREAM session has nothing to wait for on its own fd: it is added
+ * only when the bridge has closed it and no connection is active any more;
+ * sam3aProcessSessionIO() then disconnects the session (cbDisconnected). bytes
+ * that the application leaves unread on this fd hide the close
  * POSIX: FD_SETSIZE is not checked, the sets may be larger bitmaps than an
  * fd_set; with plain fd_sets use the Ex functions, or keep the descriptors
  * below FD_SETSIZE
