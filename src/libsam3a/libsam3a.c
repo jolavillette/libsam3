@@ -1001,6 +1001,40 @@ static int sam3aSesStartHandshake(Sam3ASession *ses,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// a created STREAM session: the bridge sends nothing more on its socket
+// (a late SESSION STATUS at most, dropped). the socket is read only to
+// notice that the bridge closed it, and only while the session has
+// connections: an idle session adds nothing to the sets, as before.
+// the connections are left alone: the bytes the bridge wrote on them are
+// still to be read, each one ends on its own end of stream, and the session
+// is disconnected after the last one
+static void aioSesBridgeGone(Sam3ASession *ses) { (void)ses; } // a mark
+
+static void aioSesWatcher(Sam3ASession *ses) {
+  char buf[256];
+  int rd = recv(ses->fd, buf, sizeof(buf), 0);
+  //
+  if (rd > 0)
+    return;
+  if (rd < 0) {
+#ifdef _WIN32
+    if (WSAGetLastError() == WSAEWOULDBLOCK)
+      return;
+#else
+    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+      return;
+#endif
+  }
+  ses->cbAIOProcessorR = aioSesBridgeGone;
+}
+
+// the bridge closed the session socket and the last connection has ended
+static void sesBridgeGoneCheck(Sam3ASession *ses) {
+  if (ses->cbAIOProcessorR == aioSesBridgeGone && !ses->cancelled &&
+      !sam3aIsHaveActiveConnections(ses))
+    sesDisconnect(ses);
+}
+
 static void aioSesNameMeChecker(Sam3ASession *ses) {
   SAMFieldList *rep = sam3aParseReply(ses->aio.data);
   const char *v = NULL;
@@ -1024,6 +1058,9 @@ static void aioSesNameMeChecker(Sam3ASession *ses) {
   sam3aFreeFieldList(rep);
   //
   ses->cbAIOProcessorR = ses->cbAIOProcessorW = NULL;
+  // RAW and DATAGRAM sessions get their datagrams on this socket: not read
+  if (ses->type == SAM3A_SESSION_STREAM)
+    ses->cbAIOProcessorR = aioSesWatcher;
   ses->callDisconnectCB = 1;
   if (ses->cb.cbCreated != NULL)
     ses->cb.cbCreated(ses);
@@ -1793,7 +1830,11 @@ int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
                          fd_set *wrs) {
   if (ses != NULL) {
     if (sam3aIsActiveSession(ses)) {
-      if (rds != NULL && ses->cbAIOProcessorR != NULL) {
+      if (rds != NULL && ses->cbAIOProcessorR != NULL &&
+          (ses->cbAIOProcessorR != aioSesWatcher ||
+           sam3aIsHaveActiveConnections(ses)) &&
+          (ses->cbAIOProcessorR != aioSesBridgeGone ||
+           !sam3aIsHaveActiveConnections(ses))) {
         if (maxfd < ses->fd)
           maxfd = ses->fd;
         FD_SET(ses->fd, rds);
@@ -1845,5 +1886,6 @@ void sam3aProcessSessionIO(Sam3ASession *ses, fd_set *rds, fd_set *wrs) {
           wrs != NULL && FD_ISSET(c->fd, wrs))
         c->cbAIOProcessorW(c);
     }
+    sesBridgeGoneCheck(ses);
   }
 }
