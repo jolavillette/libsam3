@@ -408,6 +408,21 @@ int sam3tcpReceiveStr(int fd, char *dest, size_t maxSize) {
       d += rd;
     }
   }
+  // the buffer is full. the line still fits when the next byte is its line
+  // feed: take it, or it would be read as an empty line by the next call
+  for (;;) {
+    char c;
+    int rd = recv(fd, &c, 1, MSG_PEEK);
+    //
+#ifndef _WIN32
+    if (rd < 0 && errno == EINTR)
+      continue; // interrupted by signal (Winsock does not set errno)
+#endif
+    // (a line with a NUL byte in it is not a SAM line)
+    if (rd == 1 && c == '\n' && sam3tcpReceive(fd, &c, 1) == 1)
+      return (memchr(dest, 0, d - dest) != NULL ? -1 : 0);
+    break;
+  }
   // alas, the string is too big
   return -1;
 }
