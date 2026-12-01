@@ -383,9 +383,9 @@ extern int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
  * Windows reports a failed connect() there and nowhere else: without it a
  * refused connection never calls cbError on that system
  * the sets are plain fd_sets. POSIX: a descriptor of FD_SETSIZE or more cannot
- * be watched with them: it is not added, and cbError is called with
- * "FD_SETSIZE" as error for its connection (one per call, the most recent
- * first), or for the session
+ * be watched with them: it is not added. for a connection select() is made to
+ * return at once and sam3aProcessSessionIOEx() calls cbError with "FD_SETSIZE"
+ * as error; for the session this function calls cbError itself
  */
 extern int sam3aAddSessionToFDSEx(Sam3ASession *ses, int maxfd, fd_set *rds,
                                   fd_set *wrs, fd_set *exs);
