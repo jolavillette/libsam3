@@ -1986,43 +1986,59 @@ static int sam3aIsInSet(int fd, fd_set *set, int checked) {
   return (FD_ISSET(fd, set) ? 1 : 0);
 }
 
-// put a socket in the sets that are not NULL, or in none of them
+// put a socket in those of the sets that are not NULL and have room for it
+// returns 0 when one of them has no room
 static int sam3aPutInSets(int fd, int *maxfd, fd_set *rds, fd_set *wrs,
                           fd_set *exs, int checked) {
-  if (!sam3aFitsSet(fd, rds, checked) || !sam3aFitsSet(fd, wrs, checked) ||
-      !sam3aFitsSet(fd, exs, checked))
-    return 0;
-  if (rds != NULL)
-    FD_SET(fd, rds);
-  if (wrs != NULL)
-    FD_SET(fd, wrs);
-  if (exs != NULL)
-    FD_SET(fd, exs);
-  if ((rds != NULL || wrs != NULL || exs != NULL) && *maxfd < fd)
-    *maxfd = fd;
-  return 1;
+  fd_set *sets[3];
+  int res = 1;
+  //
+  sets[0] = rds;
+  sets[1] = wrs;
+  sets[2] = exs;
+  for (int f = 0; f < 3; ++f) {
+    if (sets[f] == NULL)
+      continue;
+    if (!sam3aFitsSet(fd, sets[f], checked)) {
+      res = 0;
+      continue;
+    }
+    FD_SET(fd, sets[f]);
+    if (*maxfd < fd)
+      *maxfd = fd;
+  }
+  return res;
 }
 
 static int addSessionToSets(Sam3ASession *ses, int maxfd, fd_set *rds,
                             fd_set *wrs, fd_set *exs, int checked) {
-  int sesfits;
-  Sam3AConnection *unfit = NULL;
 #ifdef _WIN32
   Sam3AConnection *left = NULL, **ltail = &left, *rest = NULL, **rtail = &rest;
   Sam3AConnection *next;
+#else
+  int wake, unfit = 0;
 #endif
   //
   if (ses == NULL)
     return -1;
   if (!sam3aIsActiveSession(ses))
     return maxfd;
+#ifndef _WIN32
+  if (checked && ses->fd >= FD_SETSIZE &&
+      (ses->cbAIOProcessorR != NULL || ses->cbAIOProcessorW != NULL)) {
+    // no set can tell anything about this session: told at once, nothing of
+    // it is in the sets
+    sesError(ses, "FD_SETSIZE");
+    return maxfd;
+  }
+  wake = (!checked || ses->fd < FD_SETSIZE ? ses->fd : -1);
+#endif
   // the exception set is for a connect() in progress: Windows reports its
   // failure there only
-  sesfits = sam3aPutInSets(ses->fd, &maxfd,
-                           (ses->cbAIOProcessorR != NULL ? rds : NULL),
-                           (ses->cbAIOProcessorW != NULL ? wrs : NULL),
-                           (ses->cbAIOProcessorW == aioSesConnected ? exs : NULL),
-                           checked);
+  sam3aPutInSets(ses->fd, &maxfd, (ses->cbAIOProcessorR != NULL ? rds : NULL),
+                 (ses->cbAIOProcessorW != NULL ? wrs : NULL),
+                 (ses->cbAIOProcessorW == aioSesConnected ? exs : NULL),
+                 checked);
 #ifdef _WIN32
   // the connections that find no place now are the first ones next time
   for (Sam3AConnection *c = ses->connlist; c != NULL; c = next) {
@@ -2041,8 +2057,6 @@ static int addSessionToSets(Sam3ASession *ses, int maxfd, fd_set *rds,
                             (wr ? wrs : NULL),
                             (c->cbAIOProcessorW == aioConnConnected ? exs : NULL),
                             checked);
-      if (!fits && unfit == NULL)
-        unfit = c; // the most recent one
     }
 #ifdef _WIN32
     c->next = NULL;
@@ -2056,16 +2070,16 @@ static int addSessionToSets(Sam3ASession *ses, int maxfd, fd_set *rds,
   }
   *ltail = rest;
   ses->connlist = left;
-  (void)unfit;
-  (void)sesfits;
 #else
+    if (!fits)
+      unfit = 1;
+    else if (wake < 0 && sam3aIsActiveConnection(c))
+      wake = c->fd;
   }
-  // last, nothing of the session is used after the callback. one connection
-  // per call: a callback that opens another one is not served for ever
-  if (!sesfits)
-    sesError(ses, "FD_SETSIZE");
-  else if (unfit != NULL)
-    connError(unfit, "FD_SETSIZE");
+  // a socket that can be written makes select() return at once: then
+  // sam3aProcessSessionIOEx() tells the connections that do not fit
+  if (unfit && wake >= 0)
+    sam3aPutInSets(wake, &maxfd, NULL, wrs, NULL, checked);
 #endif
   return maxfd;
 }
@@ -2094,6 +2108,13 @@ static void processSession(Sam3ASession *ses, fd_set *rds, fd_set *wrs,
       ses->cbAIOProcessorW(ses);
     //
     for (Sam3AConnection *c = ses->connlist; c != NULL; c = c->next) {
+#ifndef _WIN32
+      // cannot be in the sets, see addSessionToSets()
+      if (checked && c->fd >= FD_SETSIZE && sam3aIsActiveConnection(c)) {
+        connError(c, "FD_SETSIZE");
+        continue;
+      }
+#endif
       if (c->fd >= 0 && !c->cancelled && c->cbAIOProcessorR != NULL &&
           sam3aIsInSet(c->fd, rds, checked))
         c->cbAIOProcessorR(c);
