@@ -27,6 +27,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1714,14 +1715,21 @@ Sam3AConnection *sam3aStreamAcceptEx(Sam3ASession *ses,
 
 ////////////////////////////////////////////////////////////////////////////////
 int sam3aSend(Sam3AConnection *conn, const void *data, int datasize) {
-  if (datasize == -1)
-    datasize = (data != NULL ? strlen((const char *)data) : 0);
+  if (datasize == -1) {
+    size_t len = (data != NULL ? strlen((const char *)data) : 0);
+    //
+    if (len > INT_MAX)
+      return -1; // the send buffer can't hold it
+    datasize = (int)len;
+  }
   //
   if (sam3aIsActiveConnection(conn) && conn->callDisconnectCB &&
       conn->cbAIOProcessorW != NULL &&
       ((datasize > 0 && data != NULL) || datasize == 0)) {
     // try to add data to send buffer
     if (datasize > 0) {
+      if (datasize > INT_MAX - conn->aio.dataUsed)
+        return -1; // the send buffer can't hold it, nothing is queued
       if (conn->aio.dataUsed + datasize > conn->aio.dataSize) {
         // we need more pepper!
         int newsz = conn->aio.dataUsed + datasize;
