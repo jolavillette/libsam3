@@ -213,6 +213,7 @@ extern int sam3aIsActiveConnection(const Sam3AConnection *conn);
  * and http://www.i2p2.i2p/streaming.html#options for STREAM options
  * if result<0: error, 'ses' fields are undefined, no need to call
  * sam3aCloseSession() if result==0: ok, all 'ses' fields are filled
+ * RAW and DATAGRAM: the datagrams that come before cbCreated are dropped
  * TODO: don't clear 'error' field on error (and set it to something meaningful)
  */
 extern int sam3aCreateSessionEx(Sam3ASession *ses,
