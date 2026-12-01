@@ -82,6 +82,7 @@ uint32_t TickCount() {
 
 ////////////////////////////////////////////////////////////////////////////////
 int libsam3a_debug = 0;
+int libsam3a_fd_limit = 0;
 
 #define DEFAULT_TCP_PORT (7656)
 #define DEFAULT_UDP_PORT (7655)
@@ -212,14 +213,6 @@ static int sam3aConnect(uint32_t ip, int port, int *complete) {
     fcntl(fd, F_SETFD, FD_CLOEXEC);
   }
 #endif
-#endif
-#ifndef _WIN32
-  // the application watches the sockets with select(): a descriptor that
-  // does not fit an fd_set cannot be used, and FD_SET would write outside it
-  if (fd >= FD_SETSIZE) {
-    close(fd);
-    return -1;
-  }
 #endif
   //
   setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (const char*)&val, sizeof(val));
@@ -1590,27 +1583,11 @@ static void aioConConnectHandshacked(Sam3AConnection *conn) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// is there room in an fd_set for one more connection of this session?
-// a Windows fd_set holds FD_SETSIZE sockets and ignores the others; elsewhere
-// the limit is on the descriptor value and sam3aConnect() checks it
-static int sam3aHasRoomInFdSet(const Sam3ASession *ses) {
-#ifdef _WIN32
-  unsigned int n = 1; // the session socket
-  //
-  for (const Sam3AConnection *c = ses->connlist; c != NULL; c = c->next)
-    ++n;
-  return (n < FD_SETSIZE);
-#else
-  (void)ses;
-  return 1;
-#endif
-}
-
 Sam3AConnection *sam3aStreamConnectEx(Sam3ASession *ses,
                                       const Sam3AConnectionCallbacks *cb,
                                       const char *destkey, int timeoutms) {
   if (sam3aIsActiveSession(ses) && ses->type == SAM3A_SESSION_STREAM &&
-      sam3aIsValidPubKey(destkey) && sam3aHasRoomInFdSet(ses)) {
+      sam3aIsValidPubKey(destkey)) {
     Sam3AConnection *conn = calloc(1, sizeof(Sam3AConnection));
     //
     if (conn == NULL)
@@ -1709,8 +1686,7 @@ static void aioConAcceptHandshacked(Sam3AConnection *conn) {
 Sam3AConnection *sam3aStreamAcceptEx(Sam3ASession *ses,
                                      const Sam3AConnectionCallbacks *cb,
                                      int timeoutms) {
-  if (sam3aIsActiveSession(ses) && ses->type == SAM3A_SESSION_STREAM &&
-      sam3aHasRoomInFdSet(ses)) {
+  if (sam3aIsActiveSession(ses) && ses->type == SAM3A_SESSION_STREAM) {
     Sam3AConnection *conn = calloc(1, sizeof(Sam3AConnection));
     //
     if (conn == NULL)
@@ -1814,10 +1790,34 @@ int sam3aCloseConnection(Sam3AConnection *conn) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// does this socket fit in the set?
+static int sam3aFitsFdSet(int fd, const fd_set *set) {
+  if (set == NULL)
+    return 1;
+#ifdef _WIN32
+  // the set holds FD_SETSIZE sockets and FD_SET ignores the others
+  if (set->fd_count < FD_SETSIZE)
+    return 1;
+  for (unsigned int f = 0; f < set->fd_count; ++f) {
+    if (set->fd_array[f] == (SOCKET)fd)
+      return 1;
+  }
+  return 0;
+#else
+  // FD_SET would write outside the set
+  return (fd < (libsam3a_fd_limit > 0 ? libsam3a_fd_limit : FD_SETSIZE));
+#endif
+}
+
 int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
                          fd_set *wrs) {
   if (ses != NULL) {
     if (sam3aIsActiveSession(ses)) {
+      if ((ses->cbAIOProcessorR != NULL && !sam3aFitsFdSet(ses->fd, rds)) ||
+          (ses->cbAIOProcessorW != NULL && !sam3aFitsFdSet(ses->fd, wrs))) {
+        sesError(ses, "FD_SETSIZE");
+        return maxfd;
+      }
       if (rds != NULL && ses->cbAIOProcessorR != NULL) {
         if (maxfd < ses->fd)
           maxfd = ses->fd;
@@ -1831,6 +1831,16 @@ int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
       }
       //
       for (Sam3AConnection *c = ses->connlist; c != NULL; c = c->next) {
+        // the callback may change the list: start again (what is already in
+        // the sets stays there)
+        while (c != NULL && sam3aIsActiveConnection(c) &&
+               ((c->cbAIOProcessorR != NULL && !sam3aFitsFdSet(c->fd, rds)) ||
+                (c->cbAIOProcessorW != NULL && !sam3aFitsFdSet(c->fd, wrs)))) {
+          connError(c, "FD_SETSIZE");
+          c = ses->connlist;
+        }
+        if (c == NULL)
+          break;
         if (sam3aIsActiveConnection(c)) {
           if (rds != NULL && c->cbAIOProcessorR != NULL) {
             if (maxfd < c->fd)

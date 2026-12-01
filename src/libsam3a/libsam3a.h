@@ -53,6 +53,11 @@ extern "C" {
 ////////////////////////////////////////////////////////////////////////////////
 extern int libsam3a_debug;
 
+/** sam3aAddSessionToFDS(), POSIX: descriptors from this value on do not fit in
+ * the sets. 0: FD_SETSIZE. an application that gives larger bitmaps than an
+ * fd_set says here how many descriptors they hold. not used on Windows */
+extern int libsam3a_fd_limit;
+
 ////////////////////////////////////////////////////////////////////////////////
 #define SAM3A_HOST_DEFAULT (NULL)
 #define SAM3A_PORT_DEFAULT (0)
@@ -364,11 +369,12 @@ static inline int sam3aNameLookup(Sam3ASession *ses,
  * append session fd to read and write sets if necessary
  * adds all alive session connections too
  * returns maxfd or -1
- * the sets cannot overflow: the functions that open a socket fail at once
- * when it would not fit an fd_set (a descriptor of FD_SETSIZE or more; on
- * Windows, a session that already fills a set with its connections). the
- * limit is the FD_SETSIZE the library was built with, and it is counted per
- * session: sessions that share the same sets share that room
+ * a socket that does not fit in the sets (POSIX: a descriptor of FD_SETSIZE or
+ * more, see libsam3a_fd_limit; Windows: a set that already holds FD_SETSIZE
+ * sockets) is not added: cbError is called for its connection, or for the
+ * session, with "FD_SETSIZE" as error, and it is cancelled. so this function
+ * can call cbError and cbDisconnected. an application that watches ses->fd and
+ * conn->fd by itself and does not call this function has no such limit
  */
 extern int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
                                 fd_set *wrs);
