@@ -368,7 +368,12 @@ static inline int sam3aNameLookup(Sam3ASession *ses,
  * append session fd to read and write sets if necessary
  * adds all alive session connections too
  * returns maxfd or -1
- * TODO: should keep fd count so it will not exceed FD_SETSIZE!
+ * POSIX: FD_SETSIZE is not checked, the sets may be larger bitmaps than an
+ * fd_set; with plain fd_sets use the Ex functions, or keep the descriptors
+ * below FD_SETSIZE
+ * Windows: a set holds FD_SETSIZE sockets. the connections of the session that
+ * find no place are served in turn, at the next calls: select() must not wait
+ * for ever when there are more sockets than that
  */
 extern int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
                                 fd_set *wrs);
@@ -377,6 +382,10 @@ extern int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
  * same, with the exception set of select()
  * Windows reports a failed connect() there and nowhere else: without it a
  * refused connection never calls cbError on that system
+ * the sets are plain fd_sets. POSIX: a descriptor of FD_SETSIZE or more cannot
+ * be watched with them: it is not added, and cbError is called with
+ * "FD_SETSIZE" as error for its connection (one per call, the most recent
+ * first), or for the session
  */
 extern int sam3aAddSessionToFDSEx(Sam3ASession *ses, int maxfd, fd_set *rds,
                                   fd_set *wrs, fd_set *exs);

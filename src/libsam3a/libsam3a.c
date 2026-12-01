@@ -1847,91 +1847,164 @@ int sam3aCloseConnection(Sam3AConnection *conn) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// 'checked': the sets are real fd_sets, what does not fit in them is told.
+// the older functions do not check, an application can give them larger
+// bitmaps than an fd_set. on Windows a set holds FD_SETSIZE sockets and FD_SET
+// ignores the others, whatever the function
+static int sam3aFitsSet(int fd, const fd_set *set, int checked) {
+  if (set == NULL)
+    return 1;
+#ifdef _WIN32
+  (void)checked;
+  if (set->fd_count < FD_SETSIZE)
+    return 1;
+  for (unsigned int f = 0; f < set->fd_count; ++f) {
+    if (set->fd_array[f] == (SOCKET)fd)
+      return 1;
+  }
+  return 0;
+#else
+  return (!checked || fd < FD_SETSIZE);
+#endif
+}
+
+static int sam3aIsInSet(int fd, fd_set *set, int checked) {
+  if (set == NULL)
+    return 0;
+#ifndef _WIN32
+  if (checked && fd >= FD_SETSIZE)
+    return 0;
+#else
+  (void)checked;
+#endif
+  return (FD_ISSET(fd, set) ? 1 : 0);
+}
+
+// put a socket in the sets that are not NULL, or in none of them
+static int sam3aPutInSets(int fd, int *maxfd, fd_set *rds, fd_set *wrs,
+                          fd_set *exs, int checked) {
+  if (!sam3aFitsSet(fd, rds, checked) || !sam3aFitsSet(fd, wrs, checked) ||
+      !sam3aFitsSet(fd, exs, checked))
+    return 0;
+  if (rds != NULL)
+    FD_SET(fd, rds);
+  if (wrs != NULL)
+    FD_SET(fd, wrs);
+  if (exs != NULL)
+    FD_SET(fd, exs);
+  if ((rds != NULL || wrs != NULL || exs != NULL) && *maxfd < fd)
+    *maxfd = fd;
+  return 1;
+}
+
+static int addSessionToSets(Sam3ASession *ses, int maxfd, fd_set *rds,
+                            fd_set *wrs, fd_set *exs, int checked) {
+  int sesfits;
+  Sam3AConnection *unfit = NULL;
+#ifdef _WIN32
+  Sam3AConnection *left = NULL, **ltail = &left, *rest = NULL, **rtail = &rest;
+  Sam3AConnection *next;
+#endif
+  //
+  if (ses == NULL)
+    return -1;
+  if (!sam3aIsActiveSession(ses))
+    return maxfd;
+  // the exception set is for a connect() in progress: Windows reports its
+  // failure there only
+  sesfits = sam3aPutInSets(ses->fd, &maxfd,
+                           (ses->cbAIOProcessorR != NULL ? rds : NULL),
+                           (ses->cbAIOProcessorW != NULL ? wrs : NULL),
+                           (ses->cbAIOProcessorW == aioSesConnected ? exs : NULL),
+                           checked);
+#ifdef _WIN32
+  // the connections that find no place now are the first ones next time
+  for (Sam3AConnection *c = ses->connlist; c != NULL; c = next) {
+    next = c->next;
+#else
+  for (Sam3AConnection *c = ses->connlist; c != NULL; c = c->next) {
+#endif
+    int fits = 1;
+    //
+    if (sam3aIsActiveConnection(c)) {
+      int wr = (c->cbAIOProcessorW != NULL &&
+                (!c->callDisconnectCB || c->aio.dataPos < c->aio.dataUsed));
+      //
+      fits = sam3aPutInSets(c->fd, &maxfd,
+                            (c->cbAIOProcessorR != NULL ? rds : NULL),
+                            (wr ? wrs : NULL),
+                            (c->cbAIOProcessorW == aioConnConnected ? exs : NULL),
+                            checked);
+      if (!fits && unfit == NULL)
+        unfit = c; // the most recent one
+    }
+#ifdef _WIN32
+    c->next = NULL;
+    if (fits) {
+      *rtail = c;
+      rtail = &c->next;
+    } else {
+      *ltail = c;
+      ltail = &c->next;
+    }
+  }
+  *ltail = rest;
+  ses->connlist = left;
+  (void)unfit;
+  (void)sesfits;
+#else
+  }
+  // last, nothing of the session is used after the callback. one connection
+  // per call: a callback that opens another one is not served for ever
+  if (!sesfits)
+    sesError(ses, "FD_SETSIZE");
+  else if (unfit != NULL)
+    connError(unfit, "FD_SETSIZE");
+#endif
+  return maxfd;
+}
+
 int sam3aAddSessionToFDS(Sam3ASession *ses, int maxfd, fd_set *rds,
                          fd_set *wrs) {
-  return sam3aAddSessionToFDSEx(ses, maxfd, rds, wrs, NULL);
+  return addSessionToSets(ses, maxfd, rds, wrs, NULL, 0);
 }
 
 int sam3aAddSessionToFDSEx(Sam3ASession *ses, int maxfd, fd_set *rds,
                            fd_set *wrs, fd_set *exs) {
-  if (ses != NULL) {
-    if (sam3aIsActiveSession(ses)) {
-      // a connect() in progress: Windows reports its failure in the
-      // exception set only
-      if (exs != NULL && ses->cbAIOProcessorW == aioSesConnected) {
-        if (maxfd < ses->fd)
-          maxfd = ses->fd;
-        FD_SET(ses->fd, exs);
-      }
-      //
-      if (rds != NULL && ses->cbAIOProcessorR != NULL) {
-        if (maxfd < ses->fd)
-          maxfd = ses->fd;
-        FD_SET(ses->fd, rds);
-      }
-      //
-      if (wrs != NULL && ses->cbAIOProcessorW != NULL) {
-        if (maxfd < ses->fd)
-          maxfd = ses->fd;
-        FD_SET(ses->fd, wrs);
-      }
-      //
-      for (Sam3AConnection *c = ses->connlist; c != NULL; c = c->next) {
-        if (sam3aIsActiveConnection(c)) {
-          if (exs != NULL && c->cbAIOProcessorW == aioConnConnected) {
-            if (maxfd < c->fd)
-              maxfd = c->fd;
-            FD_SET(c->fd, exs);
-          }
-          //
-          if (rds != NULL && c->cbAIOProcessorR != NULL) {
-            if (maxfd < c->fd)
-              maxfd = c->fd;
-            FD_SET(c->fd, rds);
-          }
-          //
-          if (wrs != NULL && c->cbAIOProcessorW != NULL) {
-            if (!c->callDisconnectCB || (c->aio.dataPos < c->aio.dataUsed)) {
-              if (maxfd < c->fd)
-                maxfd = c->fd;
-              FD_SET(c->fd, wrs);
-            }
-          }
-        }
-      }
-    }
-    return maxfd;
-  }
-  //
-  return -1;
+  return addSessionToSets(ses, maxfd, rds, wrs, exs, 1);
 }
 
-void sam3aProcessSessionIO(Sam3ASession *ses, fd_set *rds, fd_set *wrs) {
-  sam3aProcessSessionIOEx(ses, rds, wrs, NULL);
-}
-
-void sam3aProcessSessionIOEx(Sam3ASession *ses, fd_set *rds, fd_set *wrs,
-                             fd_set *exs) {
+static void processSession(Sam3ASession *ses, fd_set *rds, fd_set *wrs,
+                           fd_set *exs, int checked) {
   if (sam3aIsActiveSession(ses)) {
     if (ses->fd >= 0 && !ses->cancelled && ses->cbAIOProcessorR != NULL &&
-        rds != NULL && FD_ISSET(ses->fd, rds))
+        sam3aIsInSet(ses->fd, rds, checked))
       ses->cbAIOProcessorR(ses);
     // the end of a connect() is processed once, whichever set reports it
     if (ses->fd >= 0 && !ses->cancelled && ses->cbAIOProcessorW != NULL &&
-        ((wrs != NULL && FD_ISSET(ses->fd, wrs)) ||
-         (exs != NULL && ses->cbAIOProcessorW == aioSesConnected &&
-          FD_ISSET(ses->fd, exs))))
+        (sam3aIsInSet(ses->fd, wrs, checked) ||
+         (ses->cbAIOProcessorW == aioSesConnected &&
+          sam3aIsInSet(ses->fd, exs, checked))))
       ses->cbAIOProcessorW(ses);
     //
     for (Sam3AConnection *c = ses->connlist; c != NULL; c = c->next) {
       if (c->fd >= 0 && !c->cancelled && c->cbAIOProcessorR != NULL &&
-          rds != NULL && FD_ISSET(c->fd, rds))
+          sam3aIsInSet(c->fd, rds, checked))
         c->cbAIOProcessorR(c);
       if (c->fd >= 0 && !c->cancelled && c->cbAIOProcessorW != NULL &&
-          ((wrs != NULL && FD_ISSET(c->fd, wrs)) ||
-           (exs != NULL && c->cbAIOProcessorW == aioConnConnected &&
-            FD_ISSET(c->fd, exs))))
+          (sam3aIsInSet(c->fd, wrs, checked) ||
+           (c->cbAIOProcessorW == aioConnConnected &&
+            sam3aIsInSet(c->fd, exs, checked))))
         c->cbAIOProcessorW(c);
     }
   }
+}
+
+void sam3aProcessSessionIO(Sam3ASession *ses, fd_set *rds, fd_set *wrs) {
+  processSession(ses, rds, wrs, NULL, 0);
+}
+
+void sam3aProcessSessionIOEx(Sam3ASession *ses, fd_set *rds, fd_set *wrs,
+                             fd_set *exs) {
+  processSession(ses, rds, wrs, exs, 1);
 }
