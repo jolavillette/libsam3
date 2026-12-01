@@ -239,6 +239,19 @@ int sam3tcpConnect(const char *hostname, int port, uint32_t *ip) {
   return sam3tcpConnectIP(((struct in_addr *)host->h_addr)->s_addr, port);
 }
 
+// one close() only, also when a signal interrupts it (EINTR): the descriptor
+// is released then, and its number may already be in use for something else
+// <0: error; 0: ok
+static int sam3tcpClose(int fd) {
+  int res = close(fd);
+  //
+#ifndef _WIN32
+  if (res < 0 && errno == EINTR)
+    res = 0;
+#endif
+  return res;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // close a socket without losing what was sent: closing with unread bytes
 // resets the connection, and the peer then drops what it had not read yet.
@@ -266,7 +279,7 @@ static int sam3GracefulClose(int fd) {
   //
   // not a connected socket (a descriptor given by mistake): nothing to wait
   if (shutdown(fd, 1) != 0) // SHUT_WR, SD_SEND
-    return close(fd);
+    return sam3tcpClose(fd);
   while ((left = SAM3_CLOSE_WAIT_MS - (sam3GracefulClose_Ms() - start)) > 0 &&
          left <= SAM3_CLOSE_WAIT_MS) {
     int rd;
@@ -309,7 +322,7 @@ static int sam3GracefulClose(int fd) {
   // wake a thread that is blocked in a read on this socket, as closing
   // always did; only now, when nothing is left unread
   shutdown(fd, 2); // SHUT_RDWR, SD_BOTH
-  return close(fd);
+  return sam3tcpClose(fd);
 }
 
 // <0: error; 0: ok
