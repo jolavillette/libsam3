@@ -1177,6 +1177,14 @@ int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
       strcpyerr(ses, "INVALID_HOSTNAME");
       return -1;
     }
+    // a space, a control character or a quote would end the HOST token and
+    // add others to the command
+    for (const char *p = hostname; *p; ++p) {
+      if ((unsigned char)*p <= 32 || *p == 127 || *p == '"') {
+        strcpyerr(ses, "INVALID_HOSTNAME");
+        return -1;
+      }
+    }
     if ((ses->fwd_fd = sam3HandshakeIP(ses->ip, ses->port)) < 0) {
       strcpyerr(ses, "IO_ERROR_SK");
       goto error;
