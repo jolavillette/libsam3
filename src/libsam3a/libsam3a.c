@@ -117,6 +117,23 @@ static int isValidKey(const char *key, size_t minlen, size_t maxlen) {
   return 1;
 }
 
+// see libsam3.c: a string of the caller that goes into a command line
+static int sam3aIsOneToken(const char *s) {
+  for (; *s; ++s) {
+    if ((unsigned char)*s <= 32 || *s == 127 || *s == '"')
+      return 0;
+  }
+  return 1;
+}
+
+static int sam3aIsOneLine(const char *s) {
+  for (; *s; ++s) {
+    if (((unsigned char)*s < 32 && *s != '\t') || *s == 127)
+      return 0;
+  }
+  return 1;
+}
+
 int sam3aIsValidPubKey(const char *key) {
   return isValidKey(key, SAM3A_PUBKEY_SIZE, SAM3A_PUBKEY_SIZE + SAM3A_CERT_SIZE);
 }
@@ -1109,6 +1126,8 @@ int sam3aCreateSessionEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
       privkey = "TRANSIENT";
     strncpy(ses->privkey, privkey, sizeof(ses->privkey) - 1);
     ses->privkey[sizeof(ses->privkey) - 1] = 0;
+    if (params != NULL && !sam3aIsOneLine(params))
+      goto error;
     if (params != NULL && (ses->params = strdup(params)) == NULL)
       goto error;
     ses->timeoutms = timeoutms;
@@ -1293,6 +1312,8 @@ int sam3aNameLookupEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
     if (name == NULL || !name[0] ||
         (name[0] && toupper(name[0]) == 'M' && name[1] &&
          toupper(name[1]) == 'E' && (!name[2] || isspace(name[2]))))
+      goto error;
+    if (!sam3aIsOneToken(name))
       goto error;
     if (hostname == NULL || !hostname[0])
       hostname = "127.0.0.1";

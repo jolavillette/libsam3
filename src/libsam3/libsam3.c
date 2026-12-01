@@ -756,6 +756,28 @@ static inline void strcpyerr(Sam3Session *ses, const char *errstr) {
     strncpy(ses->error, errstr, sizeof(ses->error) - 1);
 }
 
+// strings of the caller go into SAM command lines as they are. one that is
+// the value of a parameter (a name, a key) must not hold a space, a control
+// character or a double quote: it would end the value, add parameters, or
+// with a line feed start another command
+static int sam3IsOneToken(const char *s) {
+  for (; *s; ++s) {
+    if ((unsigned char)*s <= 32 || *s == 127 || *s == '"')
+      return 0;
+  }
+  return 1;
+}
+
+// a list of options given by the caller ("key=value key=value"): spaces and
+// quotes belong there, a line feed or another control character does not
+static int sam3IsOneLine(const char *s) {
+  for (; *s; ++s) {
+    if (((unsigned char)*s < 32 && *s != '\t') || *s == 127)
+      return 0;
+  }
+  return 1;
+}
+
 int sam3GenerateKeys(Sam3Session *ses, const char *hostname, int port,
                      int sigType) {
   if (ses != NULL) {
@@ -815,6 +837,10 @@ int sam3NameLookup(Sam3Session *ses, const char *hostname, int port,
     SAMFieldList *rep = NULL;
     int fd, res = -1;
     //
+    if (!sam3IsOneToken(name)) {
+      strcpyerr(ses, "INVALID_NAME");
+      return -1;
+    }
     if ((fd = sam3Handshake(hostname, port, NULL)) < 0) {
       strcpyerr(ses, "I2P_ERROR");
       return -1;
@@ -927,6 +953,10 @@ int sam3CreateSession(Sam3Session *ses, const char *hostname, int port,
     //
     if (privkey != NULL && strlen(privkey) < SAM3_PRIVKEY_MIN_SIZE)
       goto error;
+    if (privkey != NULL && !sam3IsOneToken(privkey))
+      goto error;
+    if (params != NULL && !sam3IsOneLine(params))
+      goto error;
     if ((int)type < 0 || (int)type > 2)
       goto error;
     if (privkey == NULL)
@@ -1020,7 +1050,8 @@ Sam3Connection *sam3StreamConnect(Sam3Session *ses, const char *destkey) {
       strcpyerr(ses, "INVALID_SESSION");
       return NULL;
     }
-    if (destkey == NULL || !sam3CheckValidKeyLength(destkey)) {
+    if (destkey == NULL || !sam3CheckValidKeyLength(destkey) ||
+        !sam3IsOneToken(destkey)) {
       strcpyerr(ses, "INVALID_KEY");
       return NULL;
     }
@@ -1212,7 +1243,8 @@ int sam3DatagramSend(Sam3Session *ses, const char *destkey, const void *buf,
       strcpyerr(ses, "INVALID_SESSION");
       return -1;
     }
-    if (destkey == NULL || !sam3CheckValidKeyLength(destkey)) {
+    if (destkey == NULL || !sam3CheckValidKeyLength(destkey) ||
+        !sam3IsOneToken(destkey)) {
       strcpyerr(ses, "INVALID_KEY");
       return -1;
     }
