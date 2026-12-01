@@ -1167,6 +1167,10 @@ int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
       strcpyerr(ses, "DUPLICATE_FORWARD");
       return -1;
     }
+    if (hostname == NULL || !hostname[0]) {
+      strcpyerr(ses, "INVALID_HOSTNAME");
+      return -1;
+    }
     if ((ses->fwd_fd = sam3HandshakeIP(ses->ip, ses->port)) < 0) {
       strcpyerr(ses, "IO_ERROR_SK");
       goto error;
@@ -1193,6 +1197,10 @@ int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
   error:
     if (rep != NULL)
       sam3FreeFieldList(rep);
+    if (ses->fwd_fd >= 0) {
+      sam3tcpDisconnect(ses->fwd_fd);
+      ses->fwd_fd = -1;
+    }
     return -1;
   }
   return -1;
