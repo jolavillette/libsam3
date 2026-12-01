@@ -1038,11 +1038,13 @@ Sam3Connection *sam3StreamConnect(Sam3Session *ses, const char *destkey) {
       strcpyerr(ses, "IO_ERROR");
       goto error;
     }
-    if ((rep = sam3ReadReply(conn->fd)) == NULL) {
-      strcpyerr(ses, "IO_ERROR");
-      goto error;
-    }
+    // with SILENT=true the bridge sends no status: what comes next on the
+    // socket is already the data of the stream, not ours to read
     if (!ses->silent) {
+      if ((rep = sam3ReadReply(conn->fd)) == NULL) {
+        strcpyerr(ses, "IO_ERROR");
+        goto error;
+      }
       if (!sam3IsGoodReply(rep, "STREAM", "STATUS", "RESULT", "OK")) {
         const char *v = sam3FindField(rep, "RESULT");
         //
@@ -1054,8 +1056,10 @@ Sam3Connection *sam3StreamConnect(Sam3Session *ses, const char *destkey) {
         // no error
         strcpyerr(ses, NULL);
       }
+      sam3FreeFieldList(rep);
+    } else {
+      strcpyerr(ses, NULL);
     }
-    sam3FreeFieldList(rep);
     if (conn != NULL) {
       strncpy(conn->destkey, destkey, sizeof(conn->destkey) - 1);
       conn->destkey[sizeof(conn->destkey) - 1] = 0;
@@ -1102,13 +1106,13 @@ Sam3Connection *sam3StreamAccept(Sam3Session *ses) {
       strcpyerr(ses, "IO_ERROR_RP");
       goto error;
     }
-    if (!ses->silent) {
-      if (!sam3IsGoodReply(rep, "STREAM", "STATUS", "RESULT", "OK")) {
-        const char *v = sam3FindField(rep, "RESULT");
-        //
-        strcpyerr(ses, (v != NULL && v[0] ? v : "I2P_ERROR_RES"));
-        goto error;
-      }
+    // the command above does not say SILENT, so the bridge sends its
+    // status, on a silent session too: an error in it is an error
+    if (!sam3IsGoodReply(rep, "STREAM", "STATUS", "RESULT", "OK")) {
+      const char *v = sam3FindField(rep, "RESULT");
+      //
+      strcpyerr(ses, (v != NULL && v[0] ? v : "I2P_ERROR_RES"));
+      goto error;
     }
     if (sam3tcpReceiveStr(conn->fd, repstr, sizeof(repstr)) < 0) {
       strcpyerr(ses, "IO_ERROR_RP1");
