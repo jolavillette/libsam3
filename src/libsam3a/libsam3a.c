@@ -173,7 +173,11 @@ static uint32_t sam3aResolveHost(const char *hostname) {
   //
   if (hostname == NULL || !hostname[0])
     return 0;
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__FreeBSD__) ||            \
+    defined(__ANDROID__)
+  // the result of gethostbyname() belongs to the calling thread
+  host = gethostbyname(hostname);
+#elif defined(__linux__)
   // gethostbyname() has one result for the whole process
   struct hostent data;
   size_t size = 1024;
@@ -189,17 +193,29 @@ static uint32_t sam3aResolveHost(const char *hostname) {
   } while (gethostbyname_r(hostname, &data, buf, size, &host, &h_errno) ==
            ERANGE);
 #else
-  // the result of gethostbyname() belongs to the calling thread
-  host = gethostbyname(hostname);
+  // gethostbyname() may have one result for the whole process
+  struct addrinfo hints, *list = NULL;
+  struct sockaddr_in sa;
+  //
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM; // one result for each address
+  if ((sa.sin_addr.s_addr = inet_addr(hostname)) != INADDR_NONE) {
+    addr = (char *)&sa.sin_addr;
+  } else if (getaddrinfo(hostname, NULL, &hints, &list) == 0 && list != NULL) {
+    memcpy(&sa, list->ai_addr, sizeof(sa));
+    freeaddrinfo(list);
+    addr = (char *)&sa.sin_addr;
+  }
 #endif
   //
   if (host != NULL && host->h_name != NULL) {
     // macOS does not align the addresses nor the list
     memcpy(&addr, (const char *)host->h_addr_list, sizeof(addr));
-    // 0.x.x.x is not the address of a host
-    if (addr[0])
-      memcpy(&ip, addr, sizeof(ip));
   }
+  // 0.x.x.x is not the address of a host
+  if (addr != NULL && addr[0])
+    memcpy(&ip, addr, sizeof(ip));
   free(buf);
   if (ip == 0 && libsam3a_debug)
     fprintf(stderr, "ERROR: can't resolve '%s'\n", hostname);
