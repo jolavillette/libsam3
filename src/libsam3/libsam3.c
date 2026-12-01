@@ -363,8 +363,10 @@ int sam3tcpReceiveStr(int fd, char *dest, size_t maxSize) {
     char c;
     int rd = recv(fd, &c, 1, MSG_PEEK);
     //
+#ifndef _WIN32
     if (rd < 0 && errno == EINTR)
-      continue; // interrupted by signal
+      continue; // interrupted by signal (Winsock does not set errno)
+#endif
     if (rd == 1 && c == '\n' && sam3tcpReceive(fd, &c, 1) == 1)
       return 0;
     break;
