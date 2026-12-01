@@ -1160,6 +1160,7 @@ const char *checkIsSilent(Sam3Session *ses) {
 int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
   if (ses != NULL) {
     SAMFieldList *rep = NULL;
+    int hostlen;
     //
     if (ses->type != SAM3_SESSION_STREAM) {
       strcpyerr(ses, "INVALID_SESSION_TYPE");
@@ -1177,10 +1178,15 @@ int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
       strcpyerr(ses, "INVALID_HOSTNAME");
       return -1;
     }
+    // blanks at the end (a line feed left by fgets()) are not sent
+    hostlen = (int)strlen(hostname);
+    while (hostlen > 0 && isspace((unsigned char)hostname[hostlen - 1]))
+      --hostlen;
     // a space, a control character or a quote would end the HOST token and
     // add others to the command
-    for (const char *p = hostname; *p; ++p) {
-      if ((unsigned char)*p <= 32 || *p == 127 || *p == '"') {
+    for (int f = 0; f < hostlen; ++f) {
+      if ((unsigned char)hostname[f] <= 32 || hostname[f] == 127 ||
+          hostname[f] == '"') {
         strcpyerr(ses, "INVALID_HOSTNAME");
         return -1;
       }
@@ -1190,9 +1196,9 @@ int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
       goto error;
     }
     if (sam3tcpPrintf(ses->fwd_fd,
-                      "STREAM FORWARD ID=%s PORT=%d%s%s SILENT=%s\n",
-                      ses->channel, port, (hostname[0] ? " HOST=" : ""),
-                      hostname, checkIsSilent(ses)) < 0) {
+                      "STREAM FORWARD ID=%s PORT=%d%s%.*s SILENT=%s\n",
+                      ses->channel, port, (hostlen > 0 ? " HOST=" : ""),
+                      hostlen, hostname, checkIsSilent(ses)) < 0) {
       strcpyerr(ses, "IO_ERROR_PF");
       goto error;
     }
