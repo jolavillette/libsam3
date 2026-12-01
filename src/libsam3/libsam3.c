@@ -1172,7 +1172,7 @@ int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
       strcpyerr(ses, "DUPLICATE_FORWARD");
       return -1;
     }
-    if (hostname == NULL || !hostname[0]) {
+    if (hostname == NULL) {
       strcpyerr(ses, "INVALID_HOSTNAME");
       return -1;
     }
