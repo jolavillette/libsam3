@@ -117,21 +117,30 @@ static int isValidKey(const char *key, size_t minlen, size_t maxlen) {
   return 1;
 }
 
-// see libsam3.c: a string of the caller that goes into a command line
-static int sam3aIsOneToken(const char *s) {
-  for (; *s; ++s) {
-    if ((unsigned char)*s <= 32 || *s == 127 || *s == '"')
-      return 0;
+// a string of the caller that goes into a command line, without the blanks at
+// its end (a line feed left by fgets()); NULL when it must not be sent: a name
+// holds no other blank, no control character and no double quote, a list of
+// options no control character. to be freed by the caller
+static char *sam3aDupArgument(const char *str, int isname) {
+  size_t len = strlen(str);
+  char *res;
+  //
+  while (len > 0 && isspace((unsigned char)str[len - 1]))
+    --len;
+  for (size_t f = 0; f < len; ++f) {
+    unsigned char c = (unsigned char)str[f];
+    //
+    if (c == 127 || (c < 32 && (isname || c != '\t')) ||
+        (isname && (c == ' ' || c == '"')))
+      return NULL;
   }
-  return 1;
-}
-
-static int sam3aIsOneLine(const char *s) {
-  for (; *s; ++s) {
-    if (((unsigned char)*s < 32 && *s != '\t') || *s == 127)
-      return 0;
-  }
-  return 1;
+  if (isname && len == 0)
+    return NULL;
+  if ((res = malloc(len + 1)) == NULL)
+    return NULL;
+  memcpy(res, str, len);
+  res[len] = 0;
+  return res;
 }
 
 int sam3aIsValidPubKey(const char *key) {
@@ -1126,9 +1135,7 @@ int sam3aCreateSessionEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
       privkey = "TRANSIENT";
     strncpy(ses->privkey, privkey, sizeof(ses->privkey) - 1);
     ses->privkey[sizeof(ses->privkey) - 1] = 0;
-    if (params != NULL && !sam3aIsOneLine(params))
-      goto error;
-    if (params != NULL && (ses->params = strdup(params)) == NULL)
+    if (params != NULL && (ses->params = sam3aDupArgument(params, 0)) == NULL)
       goto error;
     ses->timeoutms = timeoutms;
     //
@@ -1313,13 +1320,11 @@ int sam3aNameLookupEx(Sam3ASession *ses, const Sam3ASessionCallbacks *cb,
         (name[0] && toupper(name[0]) == 'M' && name[1] &&
          toupper(name[1]) == 'E' && (!name[2] || isspace(name[2]))))
       goto error;
-    if (!sam3aIsOneToken(name))
-      goto error;
     if (hostname == NULL || !hostname[0])
       hostname = "127.0.0.1";
     if (port < 0 || port > 65535)
       goto error;
-    if ((ses->params = strdup(name)) == NULL)
+    if ((ses->params = sam3aDupArgument(name, 1)) == NULL)
       goto error;
     ses->timeoutms = timeoutms;
     //
