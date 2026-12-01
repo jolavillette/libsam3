@@ -125,7 +125,9 @@ static char *sam3aDupArgument(const char *str, int isname) {
   size_t len = strlen(str);
   char *res;
   //
-  while (len > 0 && isspace((unsigned char)str[len - 1]))
+  // the blanks of ASCII: isspace() follows the locale and would cut UTF-8
+  while (len > 0 && (str[len - 1] == ' ' ||
+                     (str[len - 1] >= '\t' && str[len - 1] <= '\r')))
     --len;
   for (size_t f = 0; f < len; ++f) {
     unsigned char c = (unsigned char)str[f];
