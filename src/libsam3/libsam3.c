@@ -239,11 +239,24 @@ int sam3tcpConnect(const char *hostname, int port, uint32_t *ip) {
   return sam3tcpConnectIP(((struct in_addr *)host->h_addr)->s_addr, port);
 }
 
+// one close() only, also when a signal interrupts it (EINTR): the descriptor
+// is released then, and its number may already be in use for something else
+// <0: error; 0: ok
+static int sam3tcpClose(int fd) {
+  int res = close(fd);
+  //
+#ifndef _WIN32
+  if (res < 0 && errno == EINTR)
+    res = 0;
+#endif
+  return res;
+}
+
 // <0: error; 0: ok
 int sam3tcpDisconnect(int fd) {
   if (fd >= 0) {
     shutdown(fd, SHUT_RDWR);
-    return close(fd);
+    return sam3tcpClose(fd);
   }
   //
   return -1;
