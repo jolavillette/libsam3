@@ -1001,6 +1001,133 @@ static int sam3aSesStartHandshake(Sam3ASession *ses,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////
+// datagrams of RAW and DATAGRAM sessions, for an application that gave a
+// cbDatagramRead callback; without one the socket is left to the application
+#define SAM3A_DGRAM_HEADER_MAX (8192)
+#define SAM3A_DGRAM_MAX (65536)
+
+// parse the header line at the beginning of the buffer
+// returns payload size, -1 for a line that is not a datagram, -2 for an error
+static int aioSesDatagramHeader(Sam3ASession *ses, const char *line) {
+  SAMFieldList *rep = sam3aParseReply(line);
+  const char *v;
+  int size = 0;
+  //
+  if (rep == NULL)
+    return -1;
+  if (sam3aIsGoodReply(rep, "SESSION", "STATUS", NULL, NULL)) {
+    // the bridge tells that the session has ended
+    if ((v = sam3aFindField(rep, "RESULT")) != NULL && strcmp(v, "OK") != 0) {
+      strcpyerrs(ses, v);
+      sam3aFreeFieldList(rep);
+      return -2;
+    }
+  }
+  if (!sam3aIsGoodReply(rep, "DATAGRAM", "RECEIVED", NULL, NULL) &&
+      !sam3aIsGoodReply(rep, "RAW", "RECEIVED", NULL, NULL)) {
+    sam3aFreeFieldList(rep);
+    return -1;
+  }
+  v = sam3aFindField(rep, "SIZE");
+  if (v == NULL || !v[0])
+    size = -2;
+  for (; size >= 0 && *v; ++v) {
+    if (!isdigit((unsigned char)*v) ||
+        (size = size * 10 + (*v - '0')) > SAM3A_DGRAM_MAX)
+      size = -2;
+  }
+  if (size == -2) {
+    strcpyerrs(ses, "I2P_ERROR_SIZE");
+  } else {
+    // no source in a RAW datagram
+    v = sam3aFindField(rep, "DESTINATION");
+    memset(ses->destkey, 0, sizeof(ses->destkey));
+    if (sam3aIsValidPubKey(v))
+      strncpy(ses->destkey, v, sizeof(ses->destkey) - 1);
+  }
+  sam3aFreeFieldList(rep);
+  return size;
+}
+
+// deliver the complete datagrams of the buffer; <0: the session has ended
+static int aioSesDatagramDeliver(Sam3ASession *ses) {
+  for (;;) {
+    char *eol, *copy;
+    int hlen, size;
+    //
+    if ((eol = memchr(ses->aio.data, '\n', ses->aio.dataUsed)) == NULL) {
+      if (ses->aio.dataUsed >= SAM3A_DGRAM_HEADER_MAX) {
+        sesError(ses, "I2P_ERROR");
+        return -1;
+      }
+      return 0; // the header line is not complete
+    }
+    hlen = (int)(eol - ses->aio.data) + 1;
+    if (hlen > SAM3A_DGRAM_HEADER_MAX) {
+      sesError(ses, "I2P_ERROR");
+      return -1;
+    }
+    *eol = 0;
+    size = aioSesDatagramHeader(ses, ses->aio.data);
+    *eol = '\n';
+    if (size == -2) {
+      char err[sizeof(ses->error)];
+      //
+      memcpy(err, ses->error, sizeof(err));
+      sesError(ses, err);
+      return -1;
+    }
+    if (size >= 0 && ses->aio.dataUsed - hlen < size)
+      return 0; // the datagram is not complete
+    copy = NULL;
+    if (size >= 0) {
+      // a copy: the callback may cancel the session, which frees the buffer
+      if ((copy = malloc(size + 1)) == NULL) {
+        sesError(ses, "MEMORY_ERROR");
+        return -1;
+      }
+      memcpy(copy, ses->aio.data + hlen, size);
+      copy[size] = 0;
+      hlen += size;
+    }
+    ses->aio.dataUsed -= hlen;
+    memmove(ses->aio.data, ses->aio.data + hlen, ses->aio.dataUsed);
+    if (copy != NULL) {
+      if (ses->cb.cbDatagramRead != NULL)
+        ses->cb.cbDatagramRead(ses, copy, size);
+      free(copy);
+      if (!sam3aIsActiveSession(ses) || ses->aio.data == NULL)
+        return -1; // cancelled by the callback
+    }
+  }
+}
+
+static void aioSesDatagramReader(Sam3ASession *ses) {
+  // one recv() per call: select() tells when there is more
+  int rd = recv(ses->fd, ses->aio.data + ses->aio.dataUsed,
+                ses->aio.dataSize - ses->aio.dataUsed, 0);
+  //
+  if (rd < 0) {
+#ifdef _WIN32
+    if (WSAGetLastError() == WSAEWOULDBLOCK)
+      return;
+#else
+    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+      return;
+#endif
+    sesError(ses, "IO_ERROR");
+    return;
+  }
+  if (rd == 0) {
+    // closed by the bridge
+    sesDisconnect(ses);
+    return;
+  }
+  ses->aio.dataUsed += rd;
+  aioSesDatagramDeliver(ses);
+}
+
 static void aioSesNameMeChecker(Sam3ASession *ses) {
   SAMFieldList *rep = sam3aParseReply(ses->aio.data);
   const char *v = NULL;
@@ -1024,6 +1151,19 @@ static void aioSesNameMeChecker(Sam3ASession *ses) {
   sam3aFreeFieldList(rep);
   //
   ses->cbAIOProcessorR = ses->cbAIOProcessorW = NULL;
+  if (ses->type != SAM3A_SESSION_STREAM && ses->cb.cbDatagramRead != NULL) {
+    int size = SAM3A_DGRAM_HEADER_MAX + SAM3A_DGRAM_MAX;
+    char *n = realloc(ses->aio.data, size);
+    //
+    if (n == NULL) {
+      sesError(ses, "MEMORY_ERROR");
+      return;
+    }
+    ses->aio.data = n;
+    ses->aio.dataSize = size;
+    ses->aio.dataUsed = ses->aio.dataPos = 0;
+    ses->cbAIOProcessorR = aioSesDatagramReader;
+  }
   ses->callDisconnectCB = 1;
   if (ses->cb.cbCreated != NULL)
     ses->cb.cbCreated(ses);
@@ -1740,6 +1880,62 @@ int sam3aSend(Sam3AConnection *conn, const void *data, int datasize) {
   }
   //
   return -1;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// one UDP packet to the datagram port of the bridge
+static int sam3aSendPacket(uint32_t ip, int port, const void *buf,
+                           int bufSize) {
+  struct sockaddr_in addr;
+  int fd, res;
+  //
+  if ((fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)) < 0)
+    return -1;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = ip;
+  res = sendto(fd, buf, bufSize, 0, (struct sockaddr *)&addr, sizeof(addr));
+  close(fd);
+  return (res == bufSize ? 0 : -1);
+}
+
+int sam3aDatagramSend(Sam3ASession *ses, const char *destkey, const void *buf,
+                      int bufsize) {
+  char *dbuf;
+  int res, hlen;
+  //
+  if (ses == NULL)
+    return -1;
+  if (!sam3aIsActiveSession(ses) || !ses->callDisconnectCB) {
+    // not created yet, or not any more
+    strcpyerrs(ses, "INVALID_SESSION");
+    return -1;
+  }
+  if (ses->type == SAM3A_SESSION_STREAM) {
+    strcpyerrs(ses, "INVALID_SESSION_TYPE");
+    return -1;
+  }
+  if (!sam3aIsValidPubKey(destkey)) {
+    strcpyerrs(ses, "INVALID_KEY");
+    return -1;
+  }
+  if (buf == NULL || bufsize < 1 || bufsize > 31744) {
+    strcpyerrs(ses, "INVALID_DATA");
+    return -1;
+  }
+  hlen = (int)(4 + strlen(ses->channel) + 1 + strlen(destkey) + 1);
+  if ((dbuf = malloc(hlen + 1 + bufsize)) == NULL) {
+    strcpyerrs(ses, "OUT_OF_MEMORY");
+    return -1;
+  }
+  snprintf(dbuf, hlen + 1, "3.0 %s %s\n", ses->channel, destkey);
+  memcpy(dbuf + hlen, buf, bufsize);
+  res = sam3aSendPacket(ses->ip, ses->port, dbuf, hlen + bufsize);
+  free(dbuf);
+  if (res < 0)
+    strcpyerrs(ses, "IO_ERROR");
+  return res;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
