@@ -260,6 +260,8 @@ extern int sam3aCloseSession(Sam3ASession *ses);
  * cancel SAM session (and all it's connections), but don't free() or clear
  * anything except fds returns <0 on error, 0 on ok 'ses' must be properly
  * initialized
+ * an established connection gets cbDisconnected; one that is not established
+ * yet gets cbError, with "SESSION_CLOSED" in its error field
  */
 extern int sam3aCancelSession(Sam3ASession *ses);
 
