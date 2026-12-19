@@ -798,6 +798,45 @@ static inline void strcpyerr(Sam3Session *ses, const char *errstr) {
     strncpy(ses->error, errstr, sizeof(ses->error) - 1);
 }
 
+// strings of the caller go into SAM command lines. these two functions return
+// the length to send, -1 when the string must not be sent
+#define SAM3_ARGUMENT_MAX (1024 * 1024)
+
+// a name or a key is one word, the whole of it between double quotes or not:
+// what ends a word for one bridge or another (or another quote) would add
+// parameters, a line feed would start a command. the blanks at the end (a line feed left by fgets()) are not sent; those of
+// ASCII: isspace() follows the locale and would cut UTF-8
+static int sam3TokenLength(const char *s) {
+  size_t len = strlen(s), slashes = 0;
+  int quoted;
+  //
+  while (len > 0 &&
+         (s[len - 1] == ' ' || (s[len - 1] >= '\t' && s[len - 1] <= '\r')))
+    --len;
+  if (len > SAM3_ARGUMENT_MAX)
+    return -1;
+  quoted = (len > 2 && s[0] == '"' && s[len - 1] == '"');
+  for (size_t f = quoted; f < len - quoted; ++f) {
+    if (strchr(" \t\n\b\f\"", s[f]) != NULL ||
+        (quoted && ((unsigned char)s[f] < 32 || s[f] == 127)))
+      return -1;
+  }
+  // a backslash at the end would take what follows it on the line
+  for (size_t f = len - quoted; f > 0 && s[f - 1] == '\\'; --f)
+    ++slashes;
+  return (slashes % 2 ? -1 : (int)len);
+}
+
+// a list of options ("key=value key=value") only has to stay on its line: it is
+// sent up to its first line feed, after which only blanks are accepted
+static int sam3OptionsLength(const char *s) {
+  size_t len = strcspn(s, "\n");
+  //
+  if (len > SAM3_ARGUMENT_MAX || s[len + strspn(s + len, " \t\r\n\f\b")] != 0)
+    return -1;
+  return (int)len;
+}
+
 int sam3GenerateKeys(Sam3Session *ses, const char *hostname, int port,
                      int sigType) {
   if (ses != NULL) {
@@ -855,15 +894,19 @@ int sam3NameLookup(Sam3Session *ses, const char *hostname, int port,
                    const char *name) {
   if (ses != NULL && name != NULL && name[0]) {
     SAMFieldList *rep = NULL;
-    int fd, res = -1;
+    int fd, res = -1, namelen = sam3TokenLength(name);
     //
+    if (namelen < 1) {
+      strcpyerr(ses, "INVALID_NAME");
+      return -1;
+    }
     if ((fd = sam3Handshake(hostname, port, NULL)) < 0) {
       strcpyerr(ses, "I2P_ERROR");
       return -1;
     }
     //
     strcpyerr(ses, "I2P_ERROR");
-    if (sam3tcpPrintf(fd, "NAMING LOOKUP NAME=%s\n", name) >= 0) {
+    if (sam3tcpPrintf(fd, "NAMING LOOKUP NAME=%.*s\n", namelen, name) >= 0) {
       if ((rep = sam3ReadReply(fd)) != NULL &&
           sam3IsGoodReply(rep, "NAMING", "REPLY", "RESULT", NULL)) {
         const char *rs = sam3FindField(rep, "RESULT"),
@@ -967,6 +1010,7 @@ int sam3CreateSession(Sam3Session *ses, const char *hostname, int port,
     SAMFieldList *rep;
     const char *v = NULL;
     const char *pdel = (params != NULL ? " " : "");
+    int keylen = 0, paramslen = 0;
     //
     memset(ses, 0, sizeof(Sam3Session));
     ses->fd = -1;
@@ -975,13 +1019,23 @@ int sam3CreateSession(Sam3Session *ses, const char *hostname, int port,
     //
     if (privkey != NULL && strlen(privkey) < SAM3_PRIVKEY_MIN_SIZE)
       goto error;
+    if (privkey != NULL && (keylen = sam3TokenLength(privkey)) < 0) {
+      strcpyerr(ses, "INVALID_KEY");
+      return -1;
+    }
+    if (params != NULL && (paramslen = sam3OptionsLength(params)) < 0) {
+      strcpyerr(ses, "INVALID_PARAMS");
+      return -1;
+    }
     if ((int)type < 0 || (int)type > 2)
       goto error;
     if ((int)sigType < 0 ||
         (int)sigType >= (int)(sizeof(sigtypes) / sizeof(sigtypes[0])))
       goto error;
-    if (privkey == NULL)
+    if (privkey == NULL) {
       privkey = "TRANSIENT";
+      keylen = (int)strlen(privkey);
+    }
     //
     ses->type = type;
     ses->sigType = sigType;
@@ -997,9 +1051,10 @@ int sam3CreateSession(Sam3Session *ses, const char *hostname, int port,
       fprintf(stderr, "sam3CreateSession: creating session (%s)...\n",
               typenames[(int)type]);
     if (sam3tcpPrintf(
-            ses->fd, "SESSION CREATE STYLE=%s ID=%s DESTINATION=%s %s %s %s\n",
-            typenames[(int)type], ses->channel, privkey, sigtypes[(int)sigType],
-            pdel, (params != NULL ? params : "")) < 0)
+            ses->fd, "SESSION CREATE STYLE=%s ID=%s DESTINATION=%.*s %s %s %.*s\n",
+            typenames[(int)type], ses->channel, keylen, privkey,
+            sigtypes[(int)sigType], pdel, paramslen,
+            (params != NULL ? params : "")) < 0)
       goto error;
     if ((rep = sam3ReadReply(ses->fd)) == NULL)
       goto error;
@@ -1055,6 +1110,7 @@ error:
 Sam3Connection *sam3StreamConnect(Sam3Session *ses, const char *destkey) {
   if (ses != NULL) {
     SAMFieldList *rep;
+    int keylen;
     Sam3Connection *conn;
     //
     for (size_t i = 0; destkey != NULL && destkey[i] != 0; i++){
@@ -1071,7 +1127,8 @@ Sam3Connection *sam3StreamConnect(Sam3Session *ses, const char *destkey) {
       strcpyerr(ses, "INVALID_SESSION");
       return NULL;
     }
-    if (destkey == NULL || !sam3CheckValidKeyLength(destkey)) {
+    if (destkey == NULL || !sam3CheckValidKeyLength(destkey) ||
+        (keylen = sam3TokenLength(destkey)) < 0) {
       strcpyerr(ses, "INVALID_KEY");
       return NULL;
     }
@@ -1084,8 +1141,8 @@ Sam3Connection *sam3StreamConnect(Sam3Session *ses, const char *destkey) {
       goto error;
     }
     if (sam3tcpPrintf(conn->fd,
-                      "STREAM CONNECT ID=%s DESTINATION=%s SILENT=%s\n",
-                      ses->channel, destkey, checkIsSilent(ses)) < 0) {
+                      "STREAM CONNECT ID=%s DESTINATION=%.*s SILENT=%s\n",
+                      ses->channel, keylen, destkey, checkIsSilent(ses)) < 0) {
       strcpyerr(ses, "IO_ERROR");
       goto error;
     }
@@ -1114,6 +1171,8 @@ Sam3Connection *sam3StreamConnect(Sam3Session *ses, const char *destkey) {
     if (conn != NULL) {
       strncpy(conn->destkey, destkey, sizeof(conn->destkey) - 1);
       conn->destkey[sizeof(conn->destkey) - 1] = 0;
+      if (keylen < (int)sizeof(conn->destkey))
+        conn->destkey[keylen] = 0;
       conn->ses = ses;
       conn->next = ses->connlist;
       ses->connlist = conn;
@@ -1289,8 +1348,8 @@ int sam3StreamForward(Sam3Session *ses, const char *hostname, int port) {
 int sam3DatagramSend(Sam3Session *ses, const char *destkey, const void *buf,
                      size_t bufsize) {
   if (ses != NULL) {
-    char *dbuf;
-    int res, dbufsz;
+    char *dbuf, *p;
+    int res, dbufsz, keylen, chanlen;
     //
     if (ses->type == SAM3_SESSION_STREAM) {
       strcpyerr(ses, "INVALID_SESSION_TYPE");
@@ -1300,7 +1359,8 @@ int sam3DatagramSend(Sam3Session *ses, const char *destkey, const void *buf,
       strcpyerr(ses, "INVALID_SESSION");
       return -1;
     }
-    if (destkey == NULL || !sam3CheckValidKeyLength(destkey)) {
+    if (destkey == NULL || !sam3CheckValidKeyLength(destkey) ||
+        (keylen = sam3TokenLength(destkey)) < 0) {
       strcpyerr(ses, "INVALID_KEY");
       return -1;
     }
@@ -1308,14 +1368,23 @@ int sam3DatagramSend(Sam3Session *ses, const char *destkey, const void *buf,
       strcpyerr(ses, "INVALID_DATA");
       return -1;
     }
-    dbufsz = bufsize + 4 + strlen(destkey) + 1 + strlen(ses->channel) + 1;
+    chanlen = strlen(ses->channel);
+    dbufsz = bufsize + 4 + keylen + 1 + chanlen + 1;
     if ((dbuf = malloc(dbufsz)) == NULL) {
       strcpyerr(ses, "OUT_OF_MEMORY");
       return -1;
     }
-    memset(dbuf, 0, dbufsz);
-    sprintf(dbuf, "3.0 %s %s\n", ses->channel, destkey);
-    memcpy(dbuf + strlen(dbuf), buf, bufsize);
+    // "3.0 <channel> <key>\n", then the data
+    p = dbuf;
+    memcpy(p, "3.0 ", 4);
+    p += 4;
+    memcpy(p, ses->channel, chanlen);
+    p += chanlen;
+    *p++ = ' ';
+    memcpy(p, destkey, keylen);
+    p += keylen;
+    *p++ = '\n';
+    memcpy(p, buf, bufsize);
     res = sam3udpSendToIP(ses->ip, ses->port, dbuf, dbufsz);
     free(dbuf);
     strcpyerr(ses, (res < 0 ? "IO_ERROR" : NULL));
