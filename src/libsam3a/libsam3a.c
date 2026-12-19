@@ -73,7 +73,7 @@
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
-uint32_t TickCount() {
+static uint32_t TickCount(void) {
   uint64_t mat = mach_absolute_time();
   uint32_t mul = 0x80d9594e;
   return ((((0xffffffff & mat) * mul) >> 32) + (mat >> 32) * mul) >> 23;
