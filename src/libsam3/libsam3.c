@@ -55,6 +55,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <poll.h>
 #include <sys/types.h>
 #include <sys/ioctl.h>
 #endif
@@ -169,10 +170,33 @@ int sam3tcpConnectIP(uint32_t ip, int port) {
 #endif
   //
   if (connect(fd, (struct sockaddr *)&addr, sizeof(struct sockaddr_in)) < 0) {
-    if (libsam3_debug)
-      fprintf(stderr, "ERROR: can't connect\n");
-    close(fd);
-    return -1;
+    int failed = 1;
+    //
+#ifndef _WIN32
+    // interrupted by a signal: the connection goes on by itself and must not
+    // be asked again; wait for its end and read how it ended
+    if (errno == EINTR) {
+      struct pollfd pf;
+      int res, err = 0;
+      socklen_t errlen = sizeof(err);
+      //
+      do {
+        pf.fd = fd;
+        pf.events = POLLOUT;
+        pf.revents = 0;
+        res = poll(&pf, 1, -1);
+      } while (res < 0 && errno == EINTR);
+      if (res > 0 &&
+          getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errlen) == 0 && err == 0)
+        failed = 0;
+    }
+#endif
+    if (failed) {
+      if (libsam3_debug)
+        fprintf(stderr, "ERROR: can't connect\n");
+      close(fd);
+      return -1;
+    }
   }
   //
   if (libsam3_debug && ipstr[0])
