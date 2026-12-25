@@ -661,7 +661,7 @@ static inline uint32_t hashint(uint32_t a) {
 }
 
 static uint32_t genSeed(void) {
-  volatile uint32_t seed = 1;
+  static volatile uint32_t seed = 1; // static: counts the calls of the process
   uint32_t res;
 #ifndef WIN32
   #ifndef __APPLE__
