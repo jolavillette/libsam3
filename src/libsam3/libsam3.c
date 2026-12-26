@@ -205,19 +205,74 @@ int sam3tcpConnectIP(uint32_t ip, int port) {
   return fd;
 }
 
+// IPv4 address (network byte order) of a host name or of a dotted address
+// can be called by several threads
+// <0: error; 0: ok
+static int sam3ResolveHost(const char *hostname, uint32_t *ip) {
+  struct hostent *host = NULL;
+  char *addr = NULL, *buf = NULL;
+  //
+#if defined(_WIN32) || defined(__APPLE__) || defined(__FreeBSD__) ||            \
+    defined(__ANDROID__) || (!defined(__linux__) && !defined(AI_PASSIVE)) ||    \
+    (defined(__linux__) && !defined(__USE_MISC) && !defined(_GNU_SOURCE) &&     \
+     !defined(_BSD_SOURCE))
+  // the result of gethostbyname() belongs to the calling thread. last two
+  // cases: in strict C or POSIX mode the headers may declare nothing else, it
+  // is then for one thread at a time
+  host = gethostbyname(hostname);
+#elif defined(__linux__)
+  // gethostbyname() has one result for the whole process
+  struct hostent data;
+  size_t size = 1024;
+  //
+  do {
+    char *n = realloc(buf, size *= 2);
+    //
+    if (n == NULL) {
+      free(buf);
+      return -1;
+    }
+    buf = n;
+  } while (gethostbyname_r(hostname, &data, buf, size, &host, &h_errno) ==
+           ERANGE);
+#else
+  // gethostbyname() may have one result for the whole process
+  struct addrinfo hints, *list = NULL;
+  struct sockaddr_in sa;
+  //
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM; // one result for each address
+  if ((sa.sin_addr.s_addr = inet_addr(hostname)) != INADDR_NONE) {
+    addr = (char *)&sa.sin_addr;
+  } else if (getaddrinfo(hostname, NULL, &hints, &list) == 0 && list != NULL) {
+    memcpy(&sa, list->ai_addr, sizeof(sa));
+    freeaddrinfo(list);
+    addr = (char *)&sa.sin_addr;
+  }
+#endif
+  //
+  if (host != NULL && host->h_name != NULL && host->h_name[0]) {
+    // macOS does not align the addresses nor the list
+    memcpy(&addr, (const char *)host->h_addr_list, sizeof(addr));
+  }
+  if (addr != NULL)
+    memcpy(ip, addr, sizeof(*ip));
+  else if (libsam3_debug)
+    fprintf(stderr, "ERROR: can't resolve '%s'\n", hostname);
+  free(buf);
+  return (addr != NULL ? 0 : -1);
+}
+
 /* returns fd or -1 */
 int sam3tcpConnect(const char *hostname, int port, uint32_t *ip) {
-  struct hostent *host = NULL;
+  uint32_t hostip;
   //
   if (hostname == NULL || !hostname[0] || port < 1 || port > 65535)
     return -1;
   //
-  host = gethostbyname(hostname);
-  if (host == NULL || host->h_name == NULL || !host->h_name[0]) {
-    if (libsam3_debug)
-      fprintf(stderr, "ERROR: can't resolve '%s'\n", hostname);
+  if (sam3ResolveHost(hostname, &hostip) < 0)
     return -1;
-  }
   //
   if (libsam3_debug) {
     char ipstr[18];
@@ -226,7 +281,7 @@ int sam3tcpConnect(const char *hostname, int port, uint32_t *ip) {
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    addr.sin_addr = *((struct in_addr *)host->h_addr);
+    addr.sin_addr.s_addr = hostip;
     //
     if (getnameinfo((struct sockaddr *)&addr, sizeof(struct sockaddr_in), ipstr,
                     sizeof(ipstr), NULL, 0, NI_NUMERICHOST) == 0) {
@@ -235,8 +290,8 @@ int sam3tcpConnect(const char *hostname, int port, uint32_t *ip) {
   }
   //
   if (ip != NULL)
-    *ip = ((struct in_addr *)host->h_addr)->s_addr;
-  return sam3tcpConnectIP(((struct in_addr *)host->h_addr)->s_addr, port);
+    *ip = hostip;
+  return sam3tcpConnectIP(hostip, port);
 }
 
 // one close() only, also when a signal interrupts it (EINTR): the descriptor
@@ -472,7 +527,7 @@ int sam3udpSendToIP(uint32_t ip, int port, const void *buf, size_t bufSize) {
 
 int sam3udpSendTo(const char *hostname, int port, const void *buf,
                   size_t bufSize, uint32_t *ip) {
-  struct hostent *host = NULL;
+  uint32_t hostip;
   // TODO: ipv6
   if (buf == NULL || bufSize < 1)
     return -1;
@@ -481,17 +536,12 @@ int sam3udpSendTo(const char *hostname, int port, const void *buf,
   if (port < 1 || port > 65535)
     port = 7655;
   //
-  host = gethostbyname(hostname);
-  if (host == NULL || host->h_name == NULL || !host->h_name[0]) {
-    if (libsam3_debug)
-      fprintf(stderr, "ERROR: can't resolve '%s'\n", hostname);
+  if (sam3ResolveHost(hostname, &hostip) < 0)
     return -1;
-  }
   //
   if (ip != NULL)
-    *ip = ((struct in_addr *)host->h_addr)->s_addr;
-  return sam3udpSendToIP(((struct in_addr *)host->h_addr)->s_addr, port, buf,
-                         bufSize);
+    *ip = hostip;
+  return sam3udpSendToIP(hostip, port, buf, bufSize);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
