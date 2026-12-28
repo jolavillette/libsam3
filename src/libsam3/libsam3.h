@@ -77,6 +77,9 @@ extern int sam3tcpSetTimeoutReceive(int fd, int timeoutms);
 extern int sam3tcpSend(int fd, const void *buf, size_t bufSize);
 
 /* <0: received (-res) bytes; read error */
+/* 0: the connection is closed, or a read error (a receive timeout, a reset)
+ * came before any byte: errno, WSAGetLastError() on Windows, is 0 when the
+ * connection is closed and tells the error otherwise */
 /* can return less that requesten bytes even if `allowPartial` is 0 when
  * connection is closed */
 extern ssize_t sam3tcpReceiveEx(int fd, void *buf, size_t bufSize,
