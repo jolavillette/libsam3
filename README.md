@@ -1,52 +1,46 @@
 # libsam3
 
-[![Build Status](https://travis-ci.org/i2p/libsam3.svg?branch=master)](https://travis-ci.org/i2p/libsam3)
+A small C library to connect a program to [I2P](https://geti2p.net), through the
+[SAM v3](https://geti2p.net/en/docs/api/samv3) interface of the I2P router.
+RetroShare uses it for its hidden nodes on I2P.
 
-A C library for the [SAM v3 API](https://geti2p.net/en/docs/api/samv3).
+This repository is a fork of [i2p/libsam3](https://github.com/i2p/libsam3). Its
+branch `combo` holds the fixes of
+[RetroShare Bleeding Edge](https://github.com/jolavillette/RetroShare), whose build
+downloads the library by itself: you only need this repository to work on it.
 
-## Development Status
+## Branches
 
-Maintained by idk, PRs are accepted on [I2P gitlab](https://i2pgit.org/i2p-hackers/libsam3)/[I2P gitlab](http://git.idk.i2p/i2p-hackers/libsam3), and on github at the official mirror repository: [i2p/libsam3](https://github.com/i2p/libsam3).
+| Branch | Content |
+|---|---|
+| `combo` | `master` with our fixes merged, rebuilt at each update |
+| `combo-ncs` | the commit of `combo` that Bleeding Edge compiles |
+| `fix/...` | one branch per fix |
+| `master` | the commit `combo` starts from |
 
-## Usage
+## Use it
 
-Copy the two files from one of the following locations into your codebase:
+Copy the two files of one of these folders into your program:
 
-- `src/libsam3` - Synchronous implementation.
-- `src/libsam3a` - Asynchronous implementation.
+- `src/libsam3`: each call waits for its answer.
+- `src/libsam3a`: the calls return at once, your program is told of the answers.
+  Not available on Windows.
 
-See `examples/` for how to use various parts of the API.
+The I2P router must run with its SAM interface enabled. [examples](examples)
+shows the main uses: look up a name, send and receive a stream or datagrams.
 
-## Cross-Compiling for Windows from debian:
+## Build
 
-Set your cross-compiler up:
+You need git, make and a C compiler:
 
-``` sh
-export CC=x86_64-w64-mingw32-gcc
-export CFLAGS='-Wall -O2 '
-export LDFLAGS='-lmingw32 -lws2_32 -lwsock32 -mwindows'
-```
+    git clone -b combo https://github.com/jolavillette/libsam3.git
+    cd libsam3
+    make build
+    make check
 
-and run `make build`. Only libsam3 is available for Windows, libsam3a will be
-made available at a later date.
-`
+`make build` makes `libsam3.a`, `make check` runs the tests. On Windows, link your
+program with `-lws2_32 -lwsock32`.
 
-## Linker(Windows)
+## Licence
 
-When building for Windows remember to set the flags to link to the Winsock and Windows
-libraries.
-
-`-lmingw32 -lws2_32 -lwsock32 -mwindows`
-
-This may apply when cross-compiling or compiling from Windows with mingw.
-
-## Cool Projects using libsam3
-
-Are you using libsam3 to provide an a cool I2P based feature to your project? Let us know about it(and how
-it uses libsam3) and we'll think about adding it here*!
-
- 1. [Retroshare](https://retroshare.cc)
-
-*Projects which are listed here must be actively maintained. Those which intentionally violate
-the law or the rights of a person or persons directly won't be considered. Neither will obvious
-trolling. The maintainer will make the final decision.
+A permissive licence, at the top of each source file.
