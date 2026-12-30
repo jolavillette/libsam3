@@ -5,7 +5,7 @@ A small C library to connect a program to [I2P](https://geti2p.net), through the
 RetroShare uses it for its hidden nodes on I2P.
 
 This repository is a fork of [i2p/libsam3](https://github.com/i2p/libsam3). Its
-branch `combo` holds the fixes of
+branch `bleeding-edge` holds the fixes of
 [RetroShare Bleeding Edge](https://github.com/jolavillette/RetroShare), whose build
 downloads the library by itself: you only need this repository to work on it.
 
@@ -13,10 +13,10 @@ downloads the library by itself: you only need this repository to work on it.
 
 | Branch | Content |
 |---|---|
-| `combo` | `master` with our fixes merged, rebuilt at each update |
-| `combo-ncs` | the commit of `combo` that Bleeding Edge compiles |
+| `bleeding-edge` | the official code with our fixes merged |
+| `combo-ncs` | the commit of `bleeding-edge` that Bleeding Edge compiles |
 | `fix/...` | one branch per fix |
-| `master` | the commit `combo` starts from |
+| `master` | the official code |
 
 ## Use it
 
@@ -33,7 +33,7 @@ shows the main uses: look up a name, send and receive a stream or datagrams.
 
 You need git, make and a C compiler:
 
-    git clone -b combo https://github.com/jolavillette/libsam3.git
+    git clone -b bleeding-edge https://github.com/jolavillette/libsam3.git
     cd libsam3
     make build
     make check
